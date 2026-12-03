@@ -45,7 +45,7 @@ fn args() -> Result<Args, String> {
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or(format!("{arg} needs a value"));
+        let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--port" => args.port = value()?.parse().map_err(|_| "--port must be a number")?,
             "--cookies" => args.cookies = Some(value()?),
@@ -81,17 +81,15 @@ fn main() -> ExitCode {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .build();
-    let cookies = match args.cookies {
-        Some(path) => {
-            if !std::path::Path::new(&path).is_file() {
-                eprintln!("--cookies: no file at {path}");
-                return ExitCode::FAILURE;
-            }
-            Some(path)
-        }
-        None => None,
+    if let Some(path) = &args.cookies
+        && !std::path::Path::new(path).is_file()
+    {
+        eprintln!("--cookies: no file at {path}");
+        return ExitCode::FAILURE;
+    }
+    let ytdlp = youtube::Ytdlp {
+        cookies: args.cookies,
     };
-    let ytdlp = youtube::Ytdlp { cookies };
     let app = App {
         cache,
         ytdlp,
@@ -108,7 +106,7 @@ fn main() -> ExitCode {
         };
     }
     let default_filter = if cfg!(debug_assertions) {
-        "togematch_api=debug,togematch=debug,info"
+        "togematch_api=debug,info"
     } else {
         "info"
     };
@@ -247,15 +245,9 @@ fn to_json(answer: &Answer) -> Value {
     json!({ "playlist": answer.playlist, "tracks": tracks })
 }
 
-/// Loopback, private (10/8, 172.16/12, 192.168/16), link-local, or IPv6 unique local.
+/// Loopback, private (10/8, 172.16/12, 192.168/16), or link-local (listener binds IPv4 only).
 fn is_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_local(IpAddr::V4(v4)),
-            None => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
-        },
-    }
+    matches!(ip, IpAddr::V4(v4) if v4.is_loopback() || v4.is_private() || v4.is_link_local())
 }
 
 /// A query string parameter, percent-decoded.
@@ -280,57 +272,16 @@ fn param(query: &str, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Finds a non-empty cookies file in `data/`, checking standard names first then any `*cookie*.txt` file.
-pub fn find_cookies() -> Option<String> {
-    let non_empty = |p: &std::path::Path| p.is_file() && p.metadata().is_ok_and(|m| m.len() > 0);
-    for path in [
-        "data/cookies.txt",
-        "data/youtube-cookies.txt",
-        "data/www.youtube.com_cookies.txt",
-    ] {
-        if non_empty(std::path::Path::new(path)) {
-            return Some(path.into());
-        }
-    }
-    let entries = std::fs::read_dir("data").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if non_empty(&path)
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-        {
-            let lower = name.to_lowercase();
-            if lower.contains("cookie") && lower.ends_with(".txt") {
-                return path.to_str().map(String::from);
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn local_network_only() {
-        for local in [
-            "127.0.0.1",
-            "192.168.1.20",
-            "10.1.2.3",
-            "172.16.0.9",
-            "fd00::1",
-            "::1",
-            "::ffff:192.168.1.5",
-        ] {
+        for local in ["127.0.0.1", "192.168.1.20", "10.1.2.3", "172.16.0.9"] {
             assert!(is_local(local.parse().unwrap()), "{local}");
         }
-        for public in [
-            "8.8.8.8",
-            "172.32.0.1",
-            "100.64.0.1",
-            "2001:db8::1",
-            "::ffff:1.1.1.1",
-        ] {
+        for public in ["8.8.8.8", "172.32.0.1", "100.64.0.1"] {
             assert!(!is_local(public.parse().unwrap()), "{public}");
         }
     }

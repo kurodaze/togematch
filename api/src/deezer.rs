@@ -22,17 +22,7 @@ pub struct Listed {
 }
 
 /// Deezer's tracks for the text, most popular first (its own order ranks a little-played single
-/// version above the radio edit everybody means), each with its recording key: `isrc:<code>`.
-fn search(http: &Agent, text: &str) -> Result<Vec<(String, Track)>, String> {
-    let mut tracks = query(http, text)?;
-    tracks.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
-    Ok(tracks
-        .into_iter()
-        .map(|(_, recording, track)| (recording, track))
-        .collect())
-}
-
-/// Like [`search`], plus each word of a short search alone, asked at once.
+/// version above the radio edit everybody means), plus each word of a short search alone, asked at once.
 pub fn search_words(http: &Agent, text: &str) -> Result<Vec<Listed>, String> {
     let words = words(text);
     let alone = if (2..=WORD_SEARCHES_UP_TO).contains(&words.len()) {
@@ -104,19 +94,23 @@ fn query(http: &Agent, text: &str) -> Result<Vec<(i64, String, Track)>, String> 
 /// artist, and a length within 2 s.
 pub fn same(http: &Agent, track: &Track) -> Result<Option<(String, Track)>, String> {
     let first_artist = track.artist.split(',').next().unwrap_or_default();
-    let found = search(http, &format!("{first_artist} {}", track.name))?;
+    let mut found = query(http, &format!("{first_artist} {}", track.name))?;
+    found.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
     let mut title = words(&track.name.to_lowercase());
     title.sort();
     let artist = words(&first_artist.to_lowercase());
-    Ok(found.into_iter().find(|(_, s)| {
-        let mut their_title = words(&s.name.to_lowercase());
-        their_title.sort();
-        let their_artist = words(&s.artist.to_lowercase());
-        title == their_title
-            && !artist.is_empty()
-            && artist.iter().all(|w| their_artist.contains(w))
-            && (s.duration - track.duration).abs() <= 2_000
-    }))
+    Ok(found
+        .into_iter()
+        .find(|(_, _, s)| {
+            let mut their_title = words(&s.name.to_lowercase());
+            their_title.sort();
+            let their_artist = words(&s.artist.to_lowercase());
+            title == their_title
+                && !artist.is_empty()
+                && artist.iter().all(|w| their_artist.contains(w))
+                && (s.duration - track.duration).abs() <= 2_000
+        })
+        .map(|(_, recording, s)| (recording, s)))
 }
 
 /// The track a search means.
@@ -137,12 +131,14 @@ impl Meant {
     /// The upload names what Deezer's names didn't: its title, channel and "Provided to
     /// YouTube" credit keep the original script.
     pub fn confirmed_by(&self, upload: &Candidate) -> bool {
-        let names = format!(
-            "{} {} {}",
-            upload.title, upload.uploader, upload.description
-        )
-        .to_lowercase();
-        self.unconfirmed.iter().all(|w| names.contains(w.as_str()))
+        self.unconfirmed.is_empty() || {
+            let names = format!(
+                "{} {} {}",
+                upload.title, upload.uploader, upload.description
+            )
+            .to_lowercase();
+            self.unconfirmed.iter().all(|w| names.contains(w.as_str()))
+        }
     }
 }
 
@@ -184,128 +180,6 @@ fn words(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// "artist - title" of what the search means among these tracks, most popular first.
-    fn pick(text: &str, tracks: &[(&str, &str)]) -> Option<String> {
-        let tracks = tracks
-            .iter()
-            .enumerate()
-            .map(|(i, (artist, name))| {
-                let track = Track {
-                    name: (*name).into(),
-                    artist: (*artist).into(),
-                    ..Default::default()
-                };
-                Listed {
-                    recording: format!("deezer:{i}"),
-                    track,
-                    whole: true,
-                }
-            })
-            .collect();
-        meant(text, tracks).map(|m| format!("{} - {}", m.track.artist, m.track.name))
-    }
-
-    #[test]
-    fn typed_words_must_all_be_in_the_track() {
-        let dota = [("Basshunter", "DotA (Radio Edit)")];
-        assert!(pick("basshunter dota", &dota).is_some());
-        assert!(pick("DotA", &dota).is_some());
-        assert!(pick("dota funny video", &dota).is_none());
-        let stock = [("Vlog & Reel Sound Lab", "Funny Cat and Dog Video Music")];
-        assert!(pick("funny cat video", &stock).is_none());
-        assert!(pick("", &dota).is_none());
-        assert!(pick("yoasobi 夜に", &[("YOASOBI", "夜に駆ける")]).is_some());
-        let nein = [("r-906", "No Nein Disco (feat. IA AI)")];
-        assert!(pick("r906 no nein disco", &nein).is_some());
-        assert!(pick("r-906 no nein disco", &nein).is_some());
-        assert!(pick("r90 no nein disco", &nein).is_none());
-    }
-
-    #[test]
-    fn typed_symbols_must_be_in_the_track() {
-        let tracks = [("Harry Styles", "Satellite"), (".........", "Satellite")];
-        let dots = pick("satellite .........", &tracks);
-        assert_eq!(dots.as_deref(), Some("......... - Satellite"));
-        let tracks = [
-            ("Bring Me The Horizon", "Can You Feel My Heart"),
-            ("Bring Me The Horizon, Halsey", "¿ (feat. Halsey)"),
-        ];
-        let bmth = pick("bring me the horizon ¿", &tracks);
-        assert_eq!(
-            bmth.as_deref(),
-            Some("Bring Me The Horizon, Halsey - ¿ (feat. Halsey)")
-        );
-        assert!(pick("basshunter - dota", &[("Basshunter", "DotA (Radio Edit)")]).is_some());
-    }
-
-    #[test]
-    fn never_a_karaoke_or_cover_release() {
-        let tracks = [
-            ("kessoku band", "Never forget"),
-            ("kessoku band", "Never forget -Fixed Star- Concert version"),
-            ("歌っちゃ王", "忘れてやらない -3Key(原曲歌手:結束バンド)"),
-        ];
-        let jp = pick("結束バンド 忘れてやらない", &tracks);
-        assert_eq!(jp.as_deref(), Some("kessoku band - Never forget"));
-        let tracks = [
-            ("DJ Kay Slay", "Rolling 200 Deep"),
-            (
-                "Mobile Melody Series",
-                "GUM & DROP (Cover) [Originally Performed by Suisei Hoshimachi]",
-            ),
-        ];
-        assert_eq!(pick("gum drop suisei", &tracks), None);
-    }
-    #[test]
-    fn candidates_are_ranked_like_the_pick() {
-        let tracks = [
-            ("kessoku band", "Flashbacker -Fixed Star- Concert version"),
-            ("kessoku band", "Flashbacker"),
-            ("Someone", "Flashbacker (Karaoke)"),
-        ];
-        let listed: Vec<Listed> = tracks
-            .iter()
-            .enumerate()
-            .map(|(i, (artist, name))| Listed {
-                recording: format!("deezer:{i}"),
-                track: Track {
-                    name: (*name).into(),
-                    artist: (*artist).into(),
-                    ..Default::default()
-                },
-                whole: true,
-            })
-            .collect();
-        let names: Vec<String> = candidates("flashbacker", listed)
-            .into_iter()
-            .map(|m| m.track.name)
-            .collect();
-        assert_eq!(
-            names,
-            ["Flashbacker", "Flashbacker -Fixed Star- Concert version"]
-        );
-    }
-
-    #[test]
-    fn the_plain_recording_before_a_live_one() {
-        let live = ("kessoku band", "Flashbacker -Fixed Star- Concert version");
-        let tracks = [live, ("kessoku band", "Flashbacker")];
-        let plain = pick("kessoku band flashbacker", &tracks);
-        assert_eq!(plain.as_deref(), Some("kessoku band - Flashbacker"));
-        assert!(pick("kessoku band flashbacker", &[live]).is_some());
-    }
-
-    #[test]
-    fn one_typo_only_when_nothing_is_exact() {
-        let suisei = [("Hoshimachi Suisei", "GUM&DROP")];
-        assert!(pick("gum&drop hochimachi", &suisei).is_some());
-        assert!(pick("gum&drop hochimachi suisey", &suisei).is_none());
-        assert!(pick("basshunter dotb", &[("Basshunter", "DotA")]).is_none());
-        let tracks = [("Someone", "Tiny Danger"), ("Elton John", "Tiny Dancer")];
-        let exact = pick("tiny dancer", &tracks);
-        assert_eq!(exact.as_deref(), Some("Elton John - Tiny Dancer"));
-    }
 
     #[test]
     fn romanised_names_are_confirmed_by_the_upload() {

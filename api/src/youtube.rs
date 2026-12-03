@@ -60,20 +60,34 @@ pub struct Ytdlp {
 
 impl Ytdlp {
     pub fn cookies_file(&self) -> Option<String> {
-        if let Some(file) = &self.cookies {
-            return Some(file.clone());
-        }
-        crate::find_cookies()
+        self.cookies.clone().or_else(find_cookies)
     }
+}
 
-    /// Lookups use the cookies now.
-    pub fn logged_in(&self) -> bool {
-        self.cookies_file().is_some()
-            && ASKED
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|t| t.elapsed() < LOGGED_IN_FOR)
+/// Finds a non-empty cookies file in `data/`, checking standard names first then any `*cookie*.txt`.
+fn find_cookies() -> Option<String> {
+    let non_empty = |p: &Path| p.is_file() && p.metadata().is_ok_and(|m| m.len() > 0);
+    for path in [
+        "data/cookies.txt",
+        "data/youtube-cookies.txt",
+        "data/www.youtube.com_cookies.txt",
+    ] {
+        if non_empty(Path::new(path)) {
+            return Some(path.into());
+        }
     }
+    for entry in fs::read_dir("data").ok()?.flatten() {
+        let path = entry.path();
+        if non_empty(&path)
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            let lower = name.to_lowercase();
+            if lower.contains("cookie") && lower.ends_with(".txt") {
+                return path.to_str().map(String::from);
+            }
+        }
+    }
+    None
 }
 
 /// Checks for a new yt-dlp at startup and every few hours, while the server runs.
@@ -83,7 +97,7 @@ pub fn keep_updated() {
             error!("yt-dlp: {e}");
         }
         loop {
-            update(Duration::ZERO);
+            update(UPDATE_GAP);
             thread::sleep(UPDATE_EVERY);
         }
     });
@@ -209,11 +223,22 @@ fn run_tagged(
 ) -> Result<Vec<(Option<String>, Candidate)>, String> {
     let mut updated = false;
     loop {
-        let logged_in = ytdlp.logged_in();
-        match run_once(ytdlp, targets, flat, per_target, logged_in) {
+        let cookies_path = ytdlp.cookies_file();
+        let challenged = ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < LOGGED_IN_FOR);
+        let logged_in = cookies_path.is_some() && challenged;
+        match run_once(
+            targets,
+            flat,
+            per_target,
+            cookies_path.as_deref(),
+            challenged,
+        ) {
             Err(e)
                 if !logged_in
-                    && ytdlp.cookies_file().is_some()
+                    && cookies_path.is_some()
                     && (e.contains("Sign in to confirm you") || e.contains("confirm your age")) =>
             {
                 info!("YouTube asked to sign in, so lookups use the cookies for the next hour");
@@ -231,11 +256,11 @@ fn run_tagged(
 }
 
 fn run_once(
-    ytdlp: &Ytdlp,
     targets: &[String],
     flat: bool,
     per_target: usize,
-    logged_in: bool,
+    cookies_path: Option<&str>,
+    challenged: bool,
 ) -> Result<Vec<(Option<String>, Candidate)>, String> {
     let start = Instant::now();
     debug!(
@@ -245,17 +270,16 @@ fn run_once(
     );
     let js = ensure_tools()?;
     let mut command = ytdlp_cmd(js);
-    let cookies_path = ytdlp.cookies_file();
-    let file = cookies_path.as_deref().filter(|_| logged_in);
-    if logged_in {
+    let file = cookies_path.filter(|_| challenged);
+    if challenged {
         let mut active = ACTIVE_COOKIES.lock().unwrap_or_else(|e| e.into_inner());
-        if *active != cookies_path {
-            if let Some(path) = &cookies_path {
+        if active.as_deref() != cookies_path {
+            if let Some(path) = cookies_path {
                 info!("using YouTube cookies from {path}");
             } else if active.is_some() {
                 warn!("YouTube cookies file removed; continuing without cookies");
             }
-            *active = cookies_path.clone();
+            *active = cookies_path.map(str::to_string);
         }
     }
     let cookies = match file {
@@ -283,7 +307,9 @@ fn run_once(
         cookies.save();
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
-    check_cookies(ytdlp, &stderr);
+    if let Some(path) = file {
+        check_cookies(path, &stderr);
+    }
     let rows: Vec<(Option<String>, Candidate)> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(candidate_tagged)
@@ -323,9 +349,9 @@ fn ensure_tools() -> Result<&'static str, String> {
         let mut last = UPDATES.lock().unwrap_or_else(|e| e.into_inner());
         let arch = std::env::consts::ARCH;
         if !usable_bin(YTDLP_BIN) {
-            // Each build runs only on its own libc (gcompat is not enough). The system
-            // ldd names it, as in detect-libc; a stray musl loader (musl-tools) does not.
-            let musl = fs::read_to_string("/usr/bin/ldd").is_ok_and(|s| s.contains("musl"));
+            // Each build runs only on its own libc (gcompat is not enough). Checking bytes handles
+            // both Alpine's wrapper script and musl distros where /usr/bin/ldd is an ELF symlink.
+            let musl = fs::read("/usr/bin/ldd").is_ok_and(|b| b.windows(4).any(|w| w == b"musl"));
             let libc = if musl { "musllinux" } else { "linux" };
             let name = if arch == "aarch64" {
                 format!("yt-dlp_{libc}_aarch64")
@@ -461,11 +487,7 @@ impl<'a> Cookies<'a> {
         // one left behind by a run that was killed
         let _ = fs::remove_file(&cookies.copy);
         // only for us: it holds a logged-in session
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(&cookies.copy)?.write_all(&cookies.read)?;
+        write_private(&cookies.copy, &cookies.read, false)?;
         Ok(cookies)
     }
 
@@ -484,32 +506,38 @@ impl<'a> Cookies<'a> {
         }
         let tmp = format!("{}.tmp", self.file);
         let _ = fs::remove_file(&tmp);
-        let write = (|| -> io::Result<()> {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(&tmp)?;
-            file.write_all(&learned)?;
-            file.sync_all()?;
-            fs::rename(&tmp, self.file)
-        })();
-        if let Err(e) = write {
+        if let Err(e) = write_private(Path::new(&tmp), &learned, true)
+            .and_then(|()| fs::rename(&tmp, self.file))
+        {
             let _ = fs::remove_file(&tmp);
             warn!("cookies: couldn't save {}: {e}", self.file);
         }
     }
 }
 
-fn check_cookies(ytdlp: &Ytdlp, stderr: &str) {
-    if (stderr.contains("cookies are no longer valid")
-        || stderr.contains("Your cookies are expired"))
-        && !COOKIES_DEAD.swap(true, Ordering::Relaxed)
+fn write_private(path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    if sync {
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn check_cookies(file: &str, stderr: &str) {
+    if stderr.contains("cookies are no longer valid") || stderr.contains("Your cookies are expired")
     {
-        let file = ytdlp.cookies_file().unwrap_or_default();
-        warn!(
-            "cookies: YouTube no longer accepts the ones in {file}. Export new ones, see the README"
-        );
+        if !COOKIES_DEAD.swap(true, Ordering::Relaxed) {
+            warn!(
+                "cookies: YouTube no longer accepts the ones in {file}. Export new ones, see the README"
+            );
+        }
+    } else {
+        COOKIES_DEAD.store(false, Ordering::Relaxed);
     }
 }
 
@@ -529,7 +557,7 @@ pub fn music_songs(ytdlp: &Ytdlp, text: &str) -> Result<Vec<String>, String> {
 
 /// The video id in a YouTube link (watch, youtu.be, music, shorts), or a bare id.
 pub fn video_id(link: &str) -> Option<String> {
-    let link = link.trim();
+    let link = link.trim().split('#').next().unwrap_or_default();
     let id = if let Some((_, query)) = link.split_once("watch?") {
         query.split('&').find_map(|p| p.strip_prefix("v="))?
     } else if let Some((_, rest)) = link
@@ -656,9 +684,12 @@ fn candidate_tagged(line: &str) -> Option<(Option<String>, Candidate)> {
     let v: Value = serde_json::from_str(line).ok()?;
     let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let id = text("id");
-    let uploader = Some(text("uploader"))
+    let uploader = v["uploader"]
+        .as_str()
         .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| text("channel"));
+        .or_else(|| v["channel"].as_str())
+        .unwrap_or_default()
+        .to_string();
     let playlist = v["playlist"]
         .as_str()
         .filter(|p| !p.is_empty())

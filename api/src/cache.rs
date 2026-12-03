@@ -4,8 +4,8 @@
 //! catalogue knows one) to its video. `aliases` maps the other ways of asking for a recording
 //! (a search, a Spotify track) to it, so they share one match.
 
-use rusqlite::{Connection, OptionalExtension, params};
-use std::sync::{Mutex, PoisonError};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
@@ -43,10 +43,11 @@ impl Cache {
             let _ = std::fs::create_dir_all(parent);
         }
         let db = Connection::open(path)?;
-        // busy_timeout: the CLI writes this same file while the server runs
+        // busy_timeout must precede journal_mode=WAL so concurrent CLI/server opens wait
+        // instead of failing immediately with SQLITE_BUSY.
         db.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS matches (
                  key TEXT PRIMARY KEY,
                  video TEXT,
@@ -65,23 +66,17 @@ impl Cache {
         Ok(Cache(Mutex::new(db)))
     }
 
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A stored answer that's still good.
     pub fn get(&self, key: &str) -> Option<Entry> {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         let sql =
             "SELECT video, title, artist, duration, source, updated FROM matches WHERE key = ?1";
-        let row = db.query_row(sql, [key], |r| {
-            let source: String = r.get(4)?;
-            let entry = Entry {
-                video: r.get(0)?,
-                title: r.get(1)?,
-                artist: r.get(2)?,
-                duration: r.get(3)?,
-                source: source_name(&source),
-            };
-            Ok((entry, r.get::<_, i64>(5)?))
-        });
-        let (entry, updated) = row
+        let (entry, updated) = db
+            .query_row(sql, [key], |r| Ok((row_entry(r, 0)?, r.get::<_, i64>(5)?)))
             .optional()
             .inspect_err(|e| warn!("cache: couldn't read {key}: {e}"))
             .ok()??;
@@ -97,28 +92,18 @@ impl Cache {
 
     /// Every stored answer of one kind, or all of them, newest first.
     pub fn list(&self, source: Option<&str>) -> rusqlite::Result<Vec<(String, Entry)>> {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         let mut query = db.prepare(
             "SELECT key, video, title, artist, duration, source FROM matches
              WHERE ?1 IS NULL OR source = ?1 ORDER BY updated DESC",
         )?;
-        let rows = query.query_map([source], |r| {
-            let source: String = r.get(5)?;
-            let entry = Entry {
-                video: r.get(1)?,
-                title: r.get(2)?,
-                artist: r.get(3)?,
-                duration: r.get(4)?,
-                source: source_name(&source),
-            };
-            Ok((r.get(0)?, entry))
-        })?;
+        let rows = query.query_map([source], |r| Ok((r.get(0)?, row_entry(r, 1)?)))?;
         rows.collect()
     }
 
     /// The recording a search or Spotify track was found to be, if still known.
     pub fn alias(&self, key: &str) -> Option<String> {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         let sql = "SELECT recording, updated FROM aliases WHERE key = ?1";
         let (recording, updated): (String, i64) = db
             .query_row(sql, [key], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -139,7 +124,7 @@ impl Cache {
     }
 
     fn save_alias(&self, key: &str, recording: &str, updated: i64) {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         let sql = "INSERT OR REPLACE INTO aliases VALUES (?1, ?2, ?3)";
         if let Err(err) = db.execute(sql, params![key, recording, updated]) {
             warn!("cache: couldn't save {key}: {err}");
@@ -148,7 +133,7 @@ impl Cache {
 
     /// Lets a question stand for itself again.
     pub fn unalias(&self, key: &str) {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         if let Err(err) = db.execute("DELETE FROM aliases WHERE key = ?1", [key]) {
             warn!("cache: couldn't drop {key}: {err}");
         }
@@ -156,7 +141,7 @@ impl Cache {
 
     /// Drops a match and every alias of it. Whether there was a match to drop.
     pub fn forget(&self, recording: &str) -> rusqlite::Result<bool> {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         db.execute(
             "DELETE FROM aliases WHERE recording = ?1 OR key = ?1",
             [recording],
@@ -165,7 +150,7 @@ impl Cache {
     }
 
     pub fn put(&self, key: &str, e: &Entry) {
-        let db = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = self.db();
         let sql = "INSERT OR REPLACE INTO matches VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
         if let Err(err) = db.execute(
             sql,
@@ -174,6 +159,17 @@ impl Cache {
             warn!("cache: couldn't save {key}: {err}");
         }
     }
+}
+
+fn row_entry(r: &Row<'_>, offset: usize) -> rusqlite::Result<Entry> {
+    let source: String = r.get(offset + 4)?;
+    Ok(Entry {
+        video: r.get(offset)?,
+        title: r.get(offset + 1)?,
+        artist: r.get(offset + 2)?,
+        duration: r.get(offset + 3)?,
+        source: source_name(&source),
+    })
 }
 
 fn source_name(stored: &str) -> &'static str {

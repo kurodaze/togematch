@@ -67,6 +67,8 @@ pub fn run(app: &App, words: &[String]) -> Result<(), String> {
             app.cache.put(&recording, &entry);
             if recording != asked {
                 app.cache.pin_alias(&asked, &recording);
+            } else {
+                app.cache.unalias(&asked);
             }
             println!("{}", line(&recording, &entry));
         }

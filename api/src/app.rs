@@ -8,7 +8,7 @@ use crate::{deezer, spotify, youtube};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use togematch::Track;
-use tracing::{debug, trace, warn};
+use tracing::{Level, debug, enabled, trace, warn};
 use ureq::Agent;
 
 pub struct App {
@@ -229,49 +229,7 @@ impl App {
                 });
             }
         }
-        let queries = togematch::queries(&track);
-        let results = youtube::search(&self.ytdlp, &queries)?;
-        for c in &results {
-            let score = togematch::score(&track, c);
-            let official = togematch::is_official(&track, c);
-            if let Some(s) = score {
-                debug!(
-                    "candidate {} [{:.0}s] score={s} official={official} {:?} ({:?})",
-                    c.id,
-                    c.duration as f32 / 1000.0,
-                    c.title,
-                    c.uploader
-                );
-            } else {
-                trace!(
-                    "rejected {} [{:.0}s] official={official} {:?} ({:?})",
-                    c.id,
-                    c.duration as f32 / 1000.0,
-                    c.title,
-                    c.uploader
-                );
-            }
-        }
-        // A plain YouTube search often hides OAC Art Tracks behind the artist's music video,
-        // so consult YouTube Music unless the search already found a licensed master.
-        let hit = match togematch::best(&track, &results).cloned() {
-            Some(hit) if togematch::is_licensed(&hit) => {
-                debug!("licensed match: {} ({:?})", hit.id, hit.title);
-                Some(hit)
-            }
-            other => {
-                debug!("no licensed Art Track in search results, checking YouTube Music...");
-                let mut pool: Vec<togematch::Candidate> =
-                    self.music_upload(&track).into_iter().collect();
-                if let Some(m) = pool.first() {
-                    debug!("YouTube Music candidate: {} ({:?})", m.id, m.title);
-                }
-                if let Some(prev) = other {
-                    pool.push(prev);
-                }
-                togematch::best(&track, &pool).cloned()
-            }
-        };
+        let (hit, results) = self.pick_upload(&track, |_| true)?;
         let entry = match &hit {
             Some(hit) => picked(&track, hit),
             // YouTube's top result for the plain search, if it's the artist's at the same length
@@ -294,34 +252,39 @@ impl App {
         })
     }
 
-    /// The track's upload among YouTube Music's songs, which reaches some a signed-out YouTube
-    /// search hides.
-    fn music_upload(&self, track: &Track) -> Option<togematch::Candidate> {
-        let songs = youtube::music_details(&self.ytdlp, track)
-            .inspect_err(|e| warn!("youtube music: {e}"))
-            .ok()?;
-        for c in &songs {
-            let score = togematch::score(track, c);
-            let official = togematch::is_official(track, c);
-            if let Some(s) = score {
-                debug!(
-                    "YouTube Music candidate {} [{:.0}s] score={s} official={official} {:?} ({:?})",
-                    c.id,
-                    c.duration as f32 / 1000.0,
-                    c.title,
-                    c.uploader
-                );
-            } else {
-                trace!(
-                    "YouTube Music rejected {} [{:.0}s] official={official} {:?} ({:?})",
-                    c.id,
-                    c.duration as f32 / 1000.0,
-                    c.title,
-                    c.uploader
-                );
+    /// Searches flat YouTube targets, falling back to YouTube Music unless a licensed upload
+    /// already matched. Returns the chosen upload (if any) and the flat search rows.
+    fn pick_upload(
+        &self,
+        track: &Track,
+        confirm: impl Fn(&togematch::Candidate) -> bool,
+    ) -> Result<(Option<togematch::Candidate>, Vec<togematch::Candidate>), String> {
+        let results = youtube::search(&self.ytdlp, &togematch::queries(track))?;
+        let best_search = best_logged("", track, &results)
+            .filter(|hit| confirm(hit))
+            .cloned();
+        let hit = match best_search {
+            Some(hit) if togematch::is_licensed(&hit) => {
+                debug!("licensed match: {} ({:?})", hit.id, hit.title);
+                Some(hit)
             }
-        }
-        togematch::best(track, &songs).cloned()
+            other => {
+                debug!("no licensed Art Track in search results, checking YouTube Music...");
+                let mut pool: Vec<togematch::Candidate> =
+                    youtube::music_details(&self.ytdlp, track)
+                        .inspect_err(|e| warn!("youtube music: {e}"))
+                        .ok()
+                        .and_then(|songs| best_logged("YouTube Music ", track, &songs).cloned())
+                        .filter(|hit| confirm(hit))
+                        .into_iter()
+                        .collect();
+                if let Some(prev) = other {
+                    pool.push(prev);
+                }
+                togematch::best(track, &pool).cloned()
+            }
+        };
+        Ok((hit, results))
     }
 
     /// The catalogue track Deezer says the search means, matched like a Spotify track; anything
@@ -394,48 +357,7 @@ impl App {
                 self.cache.set_alias(&key, &meant.recording);
                 return Ok(found(entry, true));
             }
-            let queries = togematch::queries(&meant.track);
-            let results = youtube::search(&self.ytdlp, &queries)?;
-            for c in &results {
-                let score = togematch::score(&meant.track, c);
-                let official = togematch::is_official(&meant.track, c);
-                let confirms = confirmed(meant, c);
-                if let Some(s) = score {
-                    debug!(
-                        "candidate {} [{:.0}s] score={s} official={official} confirms={confirms} {:?} ({:?})",
-                        c.id,
-                        c.duration as f32 / 1000.0,
-                        c.title,
-                        c.uploader
-                    );
-                } else {
-                    trace!(
-                        "rejected {} [{:.0}s] official={official} confirms={confirms} {:?} ({:?})",
-                        c.id,
-                        c.duration as f32 / 1000.0,
-                        c.title,
-                        c.uploader
-                    );
-                }
-            }
-            let best_search = togematch::best(&meant.track, &results)
-                .filter(|hit| confirmed(meant, hit))
-                .cloned();
-            let hit = match best_search {
-                Some(hit) if togematch::is_licensed(&hit) => Some(hit),
-                other => {
-                    debug!("no licensed Art Track in search results, checking YouTube Music...");
-                    let mut pool: Vec<togematch::Candidate> = self
-                        .music_upload(&meant.track)
-                        .filter(|hit| confirmed(meant, hit))
-                        .into_iter()
-                        .collect();
-                    if let Some(prev) = other {
-                        pool.push(prev);
-                    }
-                    togematch::best(&meant.track, &pool).cloned()
-                }
-            };
+            let (hit, _) = self.pick_upload(&meant.track, |hit| confirmed(meant, hit))?;
             if let Some(hit) = &hit {
                 debug!("picked match: {} ({:?})", hit.id, hit.title);
                 return Ok(matched(meant, hit));
@@ -448,8 +370,10 @@ impl App {
         // their tracks, so it has to carry them
         let symbols = togematch::symbols(text);
         let top = plain_top.as_ref().filter(|top| {
-            let names = format!("{} {}", top.title, top.uploader).to_lowercase();
-            symbols.iter().all(|s| names.contains(&s.to_lowercase()))
+            symbols.is_empty() || {
+                let names = format!("{} {}", top.title, top.uploader).to_lowercase();
+                symbols.iter().all(|s| names.contains(&s.to_lowercase()))
+            }
         });
         if let Some(t) = top
             && !art_hits.iter().any(|c| c.id == t.id)
@@ -501,15 +425,55 @@ fn other_link(q: &str) -> bool {
         .any(|scheme| q.starts_with(scheme))
 }
 
+fn best_logged<'a>(
+    label: &str,
+    track: &Track,
+    candidates: &'a [togematch::Candidate],
+) -> Option<&'a togematch::Candidate> {
+    if !enabled!(Level::DEBUG) {
+        return togematch::best(track, candidates);
+    }
+    let mut best: Option<(i64, &'a togematch::Candidate)> = None;
+    for c in candidates {
+        if let Some(s) = togematch::score(track, c) {
+            let official = togematch::is_official(track, c);
+            debug!(
+                "{label}candidate {} [{:.0}s] score={s} official={official} {:?} ({:?})",
+                c.id,
+                c.duration as f32 / 1000.0,
+                c.title,
+                c.uploader
+            );
+            if best.is_none_or(|b| s > b.0) {
+                best = Some((s, c));
+            }
+        } else if enabled!(Level::TRACE) {
+            let official = togematch::is_official(track, c);
+            trace!(
+                "{label}rejected {} [{:.0}s] official={official} {:?} ({:?})",
+                c.id,
+                c.duration as f32 / 1000.0,
+                c.title,
+                c.uploader
+            );
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 /// Searches differing only in case and spacing are the same search.
 fn text_key(text: &str) -> String {
-    format!(
-        "text:{}",
-        text.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    )
+    let mut out = String::with_capacity(5 + text.len());
+    out.push_str("text:");
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        for ch in word.chars().flat_map(char::to_lowercase) {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// The matcher's pick: "match" when it's official, else "unofficial", searched again soon.

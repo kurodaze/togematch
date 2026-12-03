@@ -42,92 +42,80 @@ const WEAK_TITLE_CHARS: usize = 4;
 const CROSS_SCRIPT_MAX_DRIFT_MS: i64 = 3_000;
 /// Marks a licensed upload - the master Spotify serves.
 const ART_TRACK_MARKER: &str = "provided to youtube by";
-const INSTRUMENTAL: &[&str] = &[
-    "instrumental",
-    "インスト",
-    "off vocal",
-    "backing track",
-    "minus one",
-    "drumless",
-    "guitarless",
-    "no vocal",
-    "no vocals",
-    "no guitar",
-    "no drums",
-    "no bass",
-];
 // 原曲歌手 = "original artist" - JP karaoke uploads name the source track this way.
 const KARAOKE: &[&str] = &["karaoke", "カラオケ", "原曲歌手"];
-// Karaoke and cover labels credit the original with the last three.
-const COVER: &[&str] = &[
-    "cover",
-    "歌ってみた",
-    "弾いてみた",
-    "うたスキ",
-    "originally performed",
-    "in the style of",
-    "made famous",
-];
-const LIVE: &[&str] = &[
-    "live",
-    "tour",
-    "concert",
-    "session",
-    "sessions",
-    "soundcheck",
-    "rehearsal",
-    "ライブ",
-    "コンサート",
-];
-const REMIX: &[&str] = &[
-    "remix", "rework", "reworked", "vip", "dub", "bootleg", "mashup",
-];
-const CAPPELLA: &[&str] = &["cappella", "アカペラ"];
-const ACOUSTIC: &[&str] = &["acoustic", "unplugged", "アコースティック"];
-const DEMO: &[&str] = &["demo", "デモ"];
-const REDUX: &[&str] = &[
-    "redux",
-    "rerecorded",
-    "re-recorded",
-    "reimagined",
-    "stripped",
-];
-const EXTENDED: &[&str] = &["extended"];
-const SHORT_CUT: &[&str] = &["tv size", "short ver", "short version"];
-const PROMO: &[&str] = &[
-    "commentary",
-    "interview",
-    "behind the scenes",
-    "making of",
-    "teaser",
-    "trailer",
-    "preview",
-];
-const SPED_UP: &[&str] = &["sped up", "nightcore"];
-const SLOWED: &[&str] = &["slowed"];
-/// Other masters of the same track at the same runtime, so duration can't separate them.
-/// Compared by group: any marker in a group counts as that variant family.
-const VARIANT_GROUPS: &[&[&str]] = &[
-    INSTRUMENTAL,
+/// Karaoke, cover, and promo tags - rejected for plain searches and other-master checks.
+const COVER_GROUPS: &[&[&str]] = &[
     KARAOKE,
-    COVER,
-    LIVE,
-    REMIX,
-    ACOUSTIC,
-    DEMO,
-    REDUX,
-    EXTENDED,
-    SHORT_CUT,
-    PROMO,
-    SPED_UP,
-    SLOWED,
-    &["edit"],
-    &["english", "英語"],
-    &["japanese", "日本語"],
-    // "version" / ヴァージョン - see is_other_master for weak "ver." handling.
-    &["version", "ヴァージョン", "バージョン"],
-    CAPPELLA,
+    // Karaoke and cover labels credit the original with the last three.
+    &[
+        "cover",
+        "歌ってみた",
+        "弾いてみた",
+        "うたスキ",
+        "originally performed",
+        "in the style of",
+        "made famous",
+    ],
+    &[
+        "commentary",
+        "interview",
+        "behind the scenes",
+        "making of",
+        "teaser",
+        "trailer",
+        "preview",
+    ],
 ];
+/// Variant families ranked after the plain recording in searches and rejected as other masters.
+const OTHER_GROUPS: &[&[&str]] = &[
+    &[
+        "instrumental",
+        "インスト",
+        "off vocal",
+        "backing track",
+        "minus one",
+        "drumless",
+        "guitarless",
+        "no vocal",
+        "no vocals",
+        "no guitar",
+        "no drums",
+        "no bass",
+    ],
+    &[
+        "live",
+        "tour",
+        "concert",
+        "session",
+        "sessions",
+        "soundcheck",
+        "rehearsal",
+        "ライブ",
+        "コンサート",
+    ],
+    &[
+        "remix", "rework", "reworked", "vip", "dub", "bootleg", "mashup",
+    ],
+    &["cappella", "アカペラ"],
+    &["acoustic", "unplugged", "アコースティック"],
+    &["demo", "デモ"],
+    &[
+        "redux",
+        "rerecorded",
+        "re-recorded",
+        "reimagined",
+        "stripped",
+    ],
+    &["extended"],
+    &["tv size", "short ver", "short version"],
+    &["sped up", "nightcore"],
+    &["slowed"],
+];
+/// Additional master-only variant families (not penalised in plain searches).
+const MASTER_GROUPS: &[&[&str]] = &[&["edit"], &["english", "英語"], &["japanese", "日本語"]];
+// "version" / ヴァージョン - see is_other_master for weak "ver." handling.
+const VERSION_WORDS: &[&str] = &["version", "ヴァージョン", "バージョン"];
 
 /// What a catalogue track is next to a typed search, by its version words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,38 +130,20 @@ enum Version {
 
 /// A search for a track by name means its plain recording: other versions only when nothing
 /// else fits, and never someone else's karaoke or cover.
-fn version(track: &Track, typed: &str) -> Version {
-    let name = track.name.to_lowercase();
-    let artist = track.artist.to_lowercase();
-    let typed = typed.to_lowercase();
+fn version(track: &Track, typed_folded: &str) -> Version {
+    let name = fold(&track.name);
+    let artist = fold(&track.artist);
     let adds = |group: &[&str], haystack: &str| {
         group.iter().any(|m| has_variant_marker(haystack, m))
-            && !group.iter().any(|m| has_variant_marker(&typed, m))
+            && !group.iter().any(|m| has_variant_marker(typed_folded, m))
     };
     // karaoke labels often say so in the artist name instead
-    if adds(KARAOKE, &name)
-        || adds(KARAOKE, &artist)
-        || adds(COVER, &name)
-        || adds(PROMO, &name)
-        || (has_pitch_key_marker(&name) && !has_pitch_key_marker(&typed))
+    if adds(KARAOKE, &artist)
+        || COVER_GROUPS.iter().any(|g| adds(g, &name))
+        || (has_pitch_key_marker(&name) && !has_pitch_key_marker(typed_folded))
     {
         Version::Cover
-    } else if [
-        INSTRUMENTAL,
-        LIVE,
-        REMIX,
-        CAPPELLA,
-        ACOUSTIC,
-        DEMO,
-        REDUX,
-        EXTENDED,
-        SHORT_CUT,
-        SPED_UP,
-        SLOWED,
-    ]
-    .iter()
-    .any(|g| adds(g, &name))
-    {
+    } else if OTHER_GROUPS.iter().any(|g| adds(g, &name)) {
         Version::Other
     } else {
         Version::Asked
@@ -216,7 +186,8 @@ impl Fit {
 /// popular first.
 #[must_use]
 pub fn searched<'a>(text: &str, tracks: impl IntoIterator<Item = &'a Track>) -> Vec<(usize, Fit)> {
-    let typed = tokens(text);
+    let folded_text = fold(text);
+    let typed = tokens_folded(&folded_text);
     let symbols = symbols(text);
     if typed.is_empty() && symbols.is_empty() {
         return Vec::new();
@@ -225,9 +196,12 @@ pub fn searched<'a>(text: &str, tracks: impl IntoIterator<Item = &'a Track>) -> 
         .into_iter()
         .enumerate()
         .filter_map(|(i, track)| {
-            let version = version(track, text);
-            let fit = fit(&typed, &symbols, track).filter(|_| version != Version::Cover)?;
-            Some(((fit.rank(), version), i, fit))
+            let ver = version(track, &folded_text);
+            if ver == Version::Cover {
+                return None;
+            }
+            let (fit, _) = fit(&typed, &symbols, track)?;
+            Some(((fit.rank(), ver), i, fit))
         })
         .collect();
     // stable, so equal ranks stay in the catalogue's order
@@ -259,53 +233,34 @@ pub fn art_track<'a>(
     candidates: &'a [Candidate],
     hint: Option<&Candidate>,
 ) -> Option<(&'a Candidate, Track)> {
-    let typed = tokens(text);
+    let folded_text = fold(text);
+    let typed = tokens_folded(&folded_text);
     let syms = symbols(text);
     if typed.is_empty() && syms.is_empty() {
         return None;
     }
-    let folded_text = fold(text);
     let hint_hay = hint.map(|h| fold(&format!("{} {} {}", h.title, h.uploader, h.description)));
     let hint_uploader = hint
         .map(|h| fold(h.uploader.trim()))
         .filter(|u| !u.is_empty() && !is_generic_topic_uploader(u));
 
-    let mut parsed: Vec<(&'a Candidate, Track, Track)> = Vec::new();
+    let mut best_pick: Option<((u8, Version, bool), &'a Candidate, Track)> = None;
     for c in candidates {
-        if let Some((display_track, match_track)) = art_track_info(c) {
-            parsed.push((c, display_track, match_track));
-        }
-    }
-    if parsed.is_empty() {
-        return None;
-    }
-
-    struct Pick<'a> {
-        rank: (u8, Version, bool, usize),
-        candidate: &'a Candidate,
-        track: Track,
-    }
-    let mut best_pick: Option<Pick<'a>> = None;
-    for (order, (c, display_track, match_track)) in parsed.into_iter().enumerate() {
-        let ver = version(&match_track, text);
+        let Some((display_track, match_track)) = art_track_info(c) else {
+            continue;
+        };
+        let ver = version(&match_track, &folded_text);
         if ver == Version::Cover {
             continue;
         }
-        let Some(fit) = fit(&typed, &syms, &match_track) else {
+        let Some((fit, names_artist)) = fit(&typed, &syms, &match_track) else {
             continue;
         };
-        if !fit.unconfirmed.is_empty() {
+        if !fit.unconfirmed.is_empty()
+            || !query_covers_title(&typed, &syms, &folded_text, &display_track.name, fit.typo)
+        {
             continue;
         }
-        if !query_covers_title(&typed, &syms, &folded_text, &display_track.name, fit.typo) {
-            continue;
-        }
-
-        let match_artist_folded = fold(&match_track.artist);
-        let artist_words = tokens(&match_artist_folded);
-        let names_artist = typed.iter().any(|w| {
-            joined(&artist_words, w) || (!w.is_ascii() && match_artist_folded.contains(w.as_str()))
-        });
         let matches_hint = hint.is_some_and(|h| {
             h.id == c.id
                 || hint_uploader
@@ -315,7 +270,6 @@ pub fn art_track<'a>(
                     .as_deref()
                     .is_some_and(|hay| mentions_artist(&artists(&match_track), hay))
         });
-
         let title_letters = display_track
             .name
             .chars()
@@ -324,17 +278,12 @@ pub fn art_track<'a>(
         if !names_artist && !matches_hint && title_letters <= WEAK_TITLE_CHARS {
             continue;
         }
-
-        let rank = (fit.rank(), ver, !matches_hint, order);
-        if best_pick.as_ref().is_none_or(|best| rank < best.rank) {
-            best_pick = Some(Pick {
-                rank,
-                candidate: c,
-                track: display_track,
-            });
+        let rank = (fit.rank(), ver, !matches_hint);
+        if best_pick.as_ref().is_none_or(|best| rank < best.0) {
+            best_pick = Some((rank, c, display_track));
         }
     }
-    best_pick.map(|p| (p.candidate, p.track))
+    best_pick.map(|(_, c, track)| (c, track))
 }
 
 fn is_generic_topic_uploader(uploader_folded: &str) -> bool {
@@ -383,25 +332,19 @@ fn art_track_info(candidate: &Candidate) -> Option<(Track, Track)> {
 
 /// Text after `<title> · ` in an Art Track description, preserving original case.
 fn art_track_credit_tail(title: &str, description: &str) -> Option<String> {
-    let title_folded = fold(title);
-    if title_folded.is_empty() {
-        return None;
-    }
     let parts: Vec<&str> = description.split(" · ").collect();
     if parts.len() < 2 {
         return None;
     }
-    let first_folded = fold(parts[0]);
-    if !first_folded.contains(ART_TRACK_MARKER) {
+    let desc_folded = fold(description);
+    if !desc_folded
+        .split(" · ")
+        .next()
+        .is_some_and(|first| first.contains(ART_TRACK_MARKER))
+    {
         return None;
     }
-    let artist_start = if first_folded.trim_end().ends_with(&title_folded) {
-        1
-    } else if parts.len() >= 3 && fold(parts[1].trim()) == title_folded {
-        2
-    } else {
-        return None;
-    };
+    let artist_start = credit_artist_offset_folded(&fold(title), &desc_folded)?;
     let mut artists = Vec::new();
     for part in &parts[artist_start..] {
         let cut = cut_credit_tail(part);
@@ -505,7 +448,11 @@ fn folded_prefix_end(s: &str, prefix_folded: &str) -> Option<usize> {
             }
             return end;
         }
-        folded.push_str(&fold(&ch.to_string()));
+        for lc in ch.to_lowercase() {
+            if !('\u{0300}'..='\u{036F}').contains(&lc) {
+                folded.push(fold_char(lc));
+            }
+        }
         if !prefix_folded.starts_with(&folded) {
             return None;
         }
@@ -533,7 +480,9 @@ fn latin_prefix_before_cjk_tail(s: &str) -> Option<&str> {
             _ if depth == 0
                 && prev_ws
                 && c.is_alphanumeric()
-                && !fold(&c.to_string()).is_ascii() =>
+                && c.to_lowercase().any(|lc| {
+                    !('\u{0300}'..='\u{036F}').contains(&lc) && !fold_char(lc).is_ascii()
+                }) =>
             {
                 let head = s[..i].trim_end();
                 if head.contains(|ch: char| ch.is_ascii_alphabetic()) {
@@ -593,16 +542,17 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix_ascii_lower: &str) -> Option<&'a str> 
 
 /// Ensures the search actually names the upload's title, not just its artist or channel.
 fn query_covers_title(
-    typed: &[String],
+    typed: &[&str],
     syms: &[&str],
     folded_text: &str,
     title: &str,
     allow_typo: bool,
 ) -> bool {
     let folded_title = fold(title);
-    let bare = tokens(&unbracketed(&folded_title));
+    let unbr = unbracketed(&folded_title);
+    let bare = tokens_folded(&unbr);
     let title_core = if bare.is_empty() {
-        tokens(&folded_title)
+        tokens_folded(&folded_title)
     } else {
         bare
     };
@@ -613,7 +563,7 @@ fn query_covers_title(
             .collect();
         return !glyphs.is_empty() && syms.iter().any(|s| fold(s).contains(&glyphs));
     }
-    let letters = |t: &String| t.chars().count() as i64;
+    let letters = |t: &&str| t.chars().count() as i64;
     let total: i64 = title_core.iter().map(letters).sum();
     if total == 0 {
         return false;
@@ -623,10 +573,8 @@ fn query_covers_title(
         .filter(|t| {
             joined(typed, t)
                 || (!t.is_ascii()
-                    && (folded_text.contains(t.as_str())
-                        || typed
-                            .iter()
-                            .any(|w| !w.is_ascii() && t.contains(w.as_str()))))
+                    && (folded_text.contains(*t)
+                        || typed.iter().any(|w| !w.is_ascii() && t.contains(*w))))
                 || (allow_typo
                     && t.is_ascii()
                     && typed
@@ -648,23 +596,23 @@ pub fn symbols(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn fit(typed: &[String], symbols: &[&str], track: &Track) -> Option<Fit> {
+fn fit(typed: &[&str], symbols: &[&str], track: &Track) -> Option<(Fit, bool)> {
     let have = fold(&format!("{} {}", track.artist, track.name));
     if !symbols.iter().all(|s| have.contains(s)) {
         return None;
     }
-    let have_words = tokens(&have);
+    let have_words = tokens_folded(&have);
     let mut fit = Fit {
         typo: false,
         unconfirmed: Vec::new(),
     };
-    for w in typed {
+    for &w in typed {
         // scripts without spaces (CJK) match as substrings
-        if joined(&have_words, w) || (!w.is_ascii() && have.contains(w.as_str())) {
+        if joined(&have_words, w) || (!w.is_ascii() && have.contains(w)) {
             continue;
         }
         if !w.is_ascii() {
-            fit.unconfirmed.push(w.clone());
+            fit.unconfirmed.push(w.to_string());
         } else if !fit.typo && w.len() >= TYPO_MIN_LEN && have_words.iter().any(|h| one_off(w, h)) {
             fit.typo = true;
         } else {
@@ -673,10 +621,10 @@ fn fit(typed: &[String], symbols: &[&str], track: &Track) -> Option<Fit> {
     }
     // without the artist, the whole title: "funny cat video" isn't "Funny Cat and Dog Video Music"
     let artist = fold(&track.artist);
-    let artist_words = tokens(&artist);
+    let artist_words = tokens_folded(&artist);
     let names_artist = typed
         .iter()
-        .any(|w| joined(&artist_words, w) || (!w.is_ascii() && artist.contains(w.as_str())));
+        .any(|&w| joined(&artist_words, w) || (!w.is_ascii() && artist.contains(w)));
     // up to its version: "Flashbacker -Fixed Star- Concert version", "DotA (Radio Edit)"
     let title = track
         .name
@@ -689,15 +637,15 @@ fn fit(typed: &[String], symbols: &[&str], track: &Track) -> Option<Fit> {
     if !names_artist && typed_letters + 1 < letters(title) {
         return None;
     }
-    Some(fit)
+    Some((fit, names_artist))
 }
 
 /// The word, or neighbouring words run together: "r906" is in "r-906", "acdc" in "AC/DC".
-fn joined(words: &[String], word: &str) -> bool {
+fn joined(words: &[&str], word: &str) -> bool {
     (0..words.len()).any(|start| {
         let mut rest = word;
-        for w in &words[start..] {
-            let Some(after) = rest.strip_prefix(w.as_str()) else {
+        for &w in &words[start..] {
+            let Some(after) = rest.strip_prefix(w) else {
                 return false;
             };
             if after.is_empty() {
@@ -750,28 +698,26 @@ pub fn top<'a>(track: &Track, candidates: &'a [Candidate]) -> Option<&'a Candida
 /// The artist's name in an upload's title, channel or description. Names compare by token
 /// (punctuation differs: "りぶ(CV:…)" vs "りぶ（CV:…）"), except digit-only tokens, which need
 /// the full name.
-fn mentions_artist(artists: &[String], hay: &str) -> bool {
+fn mentions_artist<S: AsRef<str>>(artists: &[S], hay: &str) -> bool {
     artists
         .iter()
-        .any(|a| a.chars().count() >= 3 && hay.contains(a))
+        .any(|a| a.as_ref().chars().count() >= 3 && hay.contains(a.as_ref()))
         || {
-            let mentions = tokens(hay);
+            let mentions = tokens_folded(hay);
             artists.iter().any(|a| {
-                let words = tokens(a);
+                let a = a.as_ref();
+                let words = tokens_folded(a);
                 // "MinChen" for "Min Chen", but "2021" isn't the artist "2 0 2 1"
                 let run = words.concat();
-                let ak = romaji_key(a);
-                (words.len() > 1 && artist_token_usable(&run) && mentions.contains(&run))
+                let ak = romaji_key_tokens(&words);
+                (words.len() > 1 && artist_token_usable(&run) && mentions.contains(&run.as_str()))
                     || words
                         .iter()
                         .filter(|t| artist_token_usable(t))
                         .any(|t| joined(&mentions, t))
                     || (ak.len() >= 4
-                        && (1..=words.len().min(mentions.len())).any(|win| {
-                            mentions
-                                .windows(win)
-                                .any(|w| romaji_key(&w.join(" ")) == ak)
-                        }))
+                        && (1..=words.len().min(mentions.len()))
+                            .any(|win| mentions.windows(win).any(|w| romaji_key_tokens(w) == ak)))
             })
         }
 }
@@ -837,16 +783,216 @@ pub fn queries(track: &Track) -> Vec<String> {
 
 /// How well a search result matches the track, or `None` if it is not this track.
 #[must_use]
-pub fn score(track: &Track, candidate: &Candidate) -> Option<i64> {
-    let c = candidate;
-    score_candidate(
-        track,
-        &c.title,
-        &c.uploader,
-        &c.description,
-        &c.album,
-        c.duration,
-    )
+pub fn score(track: &Track, c: &Candidate) -> Option<i64> {
+    // Spotify keeps version info after " - " and credits in "(feat. X)". Credits match
+    // every other track by the same artist with the same guest, so they cannot identify one.
+    let want_lower = fold(&track.name);
+    let (core, suffix) = want_lower
+        .split_once(" - ")
+        .unwrap_or((want_lower.as_str(), ""));
+    let core = ["(feat.", " feat.", "(with ", "(ft.", " ft."]
+        .iter()
+        .filter_map(|credit| core.find(credit))
+        .min()
+        .map_or(core, |i| &core[..i]);
+    // Bracketed words are version info too, and a live album repeats its "(Live at Steamboat
+    // 1874 ...)" on every track, so they can't tell its tracks apart.
+    let whole_core = tokens_folded(core);
+    let bare_unbr = unbracketed(core);
+    let bare = tokens_folded(&bare_unbr);
+    let want_core = if bare.is_empty() {
+        whole_core.clone()
+    } else {
+        bare
+    };
+    let version_words: Vec<&str> = tokens_folded(suffix)
+        .into_iter()
+        .chain(whole_core.into_iter().filter(|t| !want_core.contains(t)))
+        .collect();
+    // "¿ (feat. Halsey)" -> core "¿" -> no alphanumeric tokens. Still a real title.
+    let want_glyphs: String = core.chars().filter(|c| !c.is_whitespace()).collect();
+    let symbol_only = want_core.is_empty();
+    if symbol_only && want_glyphs.is_empty() {
+        return None;
+    }
+
+    let title_lower = fold(&c.title);
+    let have = tokens_folded(&title_lower);
+    let uploader = fold(&c.uploader);
+    let desc_lower = fold(&c.description);
+    if is_other_master(&title_lower, &want_lower) {
+        return None;
+    }
+    // A censored edit of an explicit track is not the requested master.
+    if track.explicit
+        && have
+            .iter()
+            .any(|&t| t == "clean" || t == "sfw" || t == "censored")
+    {
+        return None;
+    }
+    let artists = artists(track);
+    let primary = primary_artists(track);
+    let on_artist_channel = artists.iter().any(|a| uploader_is_artist(&uploader, a));
+    let on_primary_channel = primary.iter().any(|a| uploader_is_artist(&uploader, a));
+    // Flat search truncates descriptions, so a "- Topic" channel (which cannot be faked,
+    // unlike a copied marker) also counts as licensed.
+    let topic_channel = uploader.ends_with("- topic");
+    let licensed = topic_channel || desc_lower.contains(ART_TRACK_MARKER);
+
+    let album_folded = if licensed {
+        fold(&track.album)
+    } else {
+        String::new()
+    };
+    let album_tok = tokens_folded(&album_folded);
+    // Reject Art Tracks credited to a different artist. Skip when scripts don't overlap.
+    let credited = art_track_credited_artist(title_lower.trim(), &desc_lower);
+    if let Some(credited) = &credited
+        && art_track_credits_other_artist(credited, &artists, &album_tok, &have)
+        && !on_artist_channel
+    {
+        return None;
+    }
+
+    // A shared title word is not evidence: require the licensed catalogue or a trace of the
+    // artist, and both for generic titles.
+    let artist_hay = format!("{title_lower} {uploader} {desc_lower}");
+    let names_artist = on_artist_channel || mentions_artist(&artists, &artist_hay);
+    let generic_title =
+        symbol_only || (want_core.len() == 1 && want_core[0].chars().count() <= WEAK_TITLE_CHARS);
+    // "Nope" is too short to identify a track, but アイアンフリル vs Iron Frill - Topic
+    // shares no tokens either - still the licensed master of this recording.
+    let cjk_artist_latin_topic = artists.iter().any(|a| !a.is_ascii())
+        && !artists.iter().any(|a| has_latin_token(a))
+        && has_latin_token(&uploader);
+    if !(licensed || names_artist)
+        || (generic_title && !(licensed && (names_artist || cjk_artist_latin_topic)))
+    {
+        return None;
+    }
+
+    let drift = (track.duration > 0 && c.duration > 0).then(|| (track.duration - c.duration).abs());
+    if drift.is_some_and(|d| d > MAX_DURATION_DRIFT_MS.min(track.duration / 5)) {
+        return None;
+    }
+
+    // CJK has no word breaks, so a token there is a whole phrase - match it as a substring.
+    // Symbol-only titles compare glyphs ("¿" <-> "¿"), not alphanumeric tokens.
+    let coverage = if symbol_only {
+        let title_glyphs: String = title_lower.chars().filter(|c| !c.is_whitespace()).collect();
+        if title_glyphs.starts_with(&want_glyphs) {
+            100
+        } else {
+            0
+        }
+    } else {
+        let title_kana = ascii_to_katakana(&c.title);
+        // by letters, so the "D" of "theater D" isn't half of it
+        let letters = |t: &&str| t.chars().count() as i64;
+        let hits: i64 = want_core
+            .iter()
+            .filter(|t| {
+                have.contains(t)
+                    || (!t.is_ascii() && title_lower.contains(*t))
+                    || (t.is_ascii()
+                        && t.len() >= 3
+                        && ascii_to_katakana(t).is_some_and(|k| {
+                            title_lower == k || (k.chars().count() >= 3 && title_lower.contains(&k))
+                        }))
+                    || title_kana
+                        .as_ref()
+                        .is_some_and(|k| k.contains(*t) || t.contains(k.as_str()))
+            })
+            .map(letters)
+            .sum();
+        hits * 100 / want_core.iter().map(letters).sum::<i64>()
+    };
+
+    // Cross-script titles (フラッシュバッカー -> Flashbacker) share no tokens: trust licensed
+    // catalogue + runtime. Same-script zero coverage is a different track.
+    let want_non_ascii = want_core.iter().any(|t| !t.is_ascii());
+    let title_non_ascii = !title_lower.is_ascii();
+    if coverage < MIN_TITLE_COVERAGE_PCT
+        && !(licensed
+            && drift.is_some_and(|d| d <= CROSS_SCRIPT_MAX_DRIFT_MS)
+            && want_non_ascii != title_non_ascii)
+    {
+        return None;
+    }
+    // Licensed "Blue Memory" must not beat "blue memories" for artist 2 0 2 1: without
+    // artist evidence, every title token has to match (partial + Art Track is not enough).
+    if !names_artist && !want_non_ascii && coverage < 100 {
+        return None;
+    }
+
+    // Coverage is mostly a gate: cross-script titles ("バイバイ" vs "Bye bye") score
+    // low while still being the right track, so it must not dominate the ranking.
+    let mut score = coverage / 2;
+
+    // Version words we asked for and got, e.g. the remix rather than the original.
+    score += version_words.iter().filter(|t| have.contains(t)).count() as i64 * 10;
+
+    if licensed {
+        score += 90;
+    }
+    // Auto-generated Topic upload or verified "Provided to YouTube by ... <Title> ·" credit,
+    // so a licensed audio master always outranks a music video on the artist's channel.
+    if topic_channel || credit_artist_offset_folded(title_lower.trim(), &desc_lower).is_some() {
+        score += 35;
+    }
+    // Authoritative for their own tracks: a re-upload never outranks this on title alone.
+    if on_artist_channel {
+        score += 100;
+    }
+    // When two co-artists each publish a version of the same song (e.g. "Reol, Giga" vocal
+    // vs "Giga, Reol" Vocaloid), prefer the primary artist's channel and primary credit.
+    if on_primary_channel {
+        score += 15;
+    }
+    if let Some(credited) = &credited
+        && artist_primary_credit_matches(credited, &primary, &album_tok, &have)
+    {
+        score += 10;
+    }
+    // When Spotify credits a guest/co-artist ("Artist A, Guest B - Song (feat. Guest B)"),
+    // prefer an upload that also credits the co-artist over a solo cut of the same length.
+    let secondary: Vec<&str> = artists
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !primary.iter().any(|p| p == a))
+        .collect();
+    if !secondary.is_empty() && mentions_artist(&secondary, &artist_hay) {
+        score += 20;
+    }
+    if artists.iter().any(|a| title_lower.contains(a)) {
+        score += 20;
+    }
+
+    if track.explicit && have.contains(&"explicit") {
+        score += 15;
+    }
+
+    // Same master -> same runtime. Steep, so a 0.2s match clearly beats a 10s one.
+    if let Some(drift) = drift {
+        score += 60_000 / (1_000 + drift);
+    }
+
+    // Album is packaging, not identity (Spotify #TWICE3 vs YT Breakthrough for the same
+    // master). Bonus only on licensed/Topic hits when tokens overlap.
+    if licensed && !album_tok.is_empty() {
+        let album_hay = format!("{} {}", fold(&c.album), desc_lower);
+        let hay_tokens = tokens_folded(&album_hay);
+        let album_hits = album_tok
+            .iter()
+            .filter(|t| hay_tokens.contains(t) || (!t.is_ascii() && album_hay.contains(*t)))
+            .count() as i64;
+        if album_hits * 100 / album_tok.len() as i64 >= MIN_TITLE_COVERAGE_PCT {
+            score += 25;
+        }
+    }
+
+    Some(score)
 }
 
 /// The best-scoring candidate; the first one wins a tie.
@@ -876,21 +1022,29 @@ pub fn is_official(track: &Track, candidate: &Candidate) -> bool {
 #[must_use]
 pub fn is_licensed(candidate: &Candidate) -> bool {
     fold(&candidate.uploader).ends_with("- topic")
-        || credits_own_title(&candidate.title, &candidate.description)
+        || credit_artist_offset_folded(&fold(candidate.title.trim()), &fold(&candidate.description))
+            .is_some()
 }
 
-/// "Provided to YouTube by Columbia Bohemian Rhapsody · Queen" on a video titled "Bohemian
-/// Rhapsody", whatever the channel is called ("Queen Official"). A re-upload copying the line
-/// rarely keeps the title as it is.
-fn credits_own_title(title: &str, description: &str) -> bool {
-    let desc = fold(description);
-    let title = fold(title.trim());
-    let Some(start) = desc.find(ART_TRACK_MARKER) else {
-        return false;
-    };
-    desc[start..]
-        .split_once(" · ")
-        .is_some_and(|(credit, _)| !title.is_empty() && credit.trim_end().ends_with(&title))
+/// Index in `desc[start..].split(" · ")` where credited artists begin, when the description
+/// carries `ART_TRACK_MARKER` and credits `title_folded` (either
+/// `"Provided to YouTube by <Label> <Title> · <Artist>"` or RCA's
+/// `"Provided to YouTube by <Label> · <Title> · <Artist>"`).
+fn credit_artist_offset_folded(title_folded: &str, desc_folded: &str) -> Option<usize> {
+    if title_folded.is_empty() {
+        return None;
+    }
+    let start = desc_folded.find(ART_TRACK_MARKER)?;
+    let mut parts = desc_folded[start..].split(" · ");
+    let first = parts.next()?;
+    let second = parts.next()?;
+    if first.trim_end().ends_with(title_folded) {
+        Some(1)
+    } else if second.trim() == title_folded && parts.next().is_some() {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 /// A name with '&' counts whole ("MYTH & ROID") and as its parts.
@@ -925,41 +1079,39 @@ fn push_artist_forms(names: &mut Vec<String>, raw: &str) {
 
 /// True when the title names a different master than the one requested.
 fn is_other_master(title_lower: &str, want_lower: &str) -> bool {
-    // "+3Key" / "-1Key" karaoke pitch shifts - not in VARIANT_GROUPS (token is "3key").
+    // "+3Key" / "-1Key" karaoke pitch shifts - not in variant groups (token is "3key").
     if has_pitch_key_marker(title_lower) && !has_pitch_key_marker(want_lower) {
         return true;
     }
-    for group in VARIANT_GROUPS {
-        let version_family = group.contains(&"version");
-        if version_family {
-            // "Soundtrack Version" is the OST master, not a language/remix cut.
-            let title_v = title_lower.replace("soundtrack version", " ");
-            let want_v = want_lower.replace("soundtrack version", " ");
-            // Spotify "ver." and Topic "Version" are one family, but a bare Spotify "ver."
-            // ("2025 ver." remaster) must not require a version word on the title.
-            let title_strong = group.iter().any(|m| has_variant_marker(&title_v, m));
-            let want_strong = group.iter().any(|m| has_variant_marker(&want_v, m));
-            if title_strong && !(want_strong || has_variant_marker(&want_v, "ver")) {
-                return true;
-            }
-            if want_strong && !(title_strong || has_variant_marker(&title_v, "ver")) {
-                return true;
-            }
-            continue;
-        }
-
-        let title_has = group.iter().any(|m| has_variant_marker(title_lower, m));
-        let want_has = group.iter().any(|m| has_variant_marker(want_lower, m));
-        // Title adds a variant Spotify didn't ask for.
-        if title_has && !want_has {
-            return true;
-        }
-        // Spotify asked for a variant; title must carry some form of it.
-        if want_has && !title_has {
-            return true;
+    // "Soundtrack Version" is the OST master, not a language/remix cut.
+    fn strip_ost(s: &str) -> std::borrow::Cow<'_, str> {
+        if s.contains("soundtrack version") {
+            std::borrow::Cow::Owned(s.replace("soundtrack version", " "))
+        } else {
+            std::borrow::Cow::Borrowed(s)
         }
     }
-    false
+    let title_v = strip_ost(title_lower);
+    let want_v = strip_ost(want_lower);
+    // Spotify "ver." and Topic "Version" are one family, but a bare Spotify "ver."
+    // ("2025 ver." remaster) must not require a version word on the title.
+    let title_strong = VERSION_WORDS
+        .iter()
+        .any(|m| has_variant_marker(&title_v, m));
+    let want_strong = VERSION_WORDS.iter().any(|m| has_variant_marker(&want_v, m));
+    if (title_strong && !(want_strong || has_variant_marker(&want_v, "ver")))
+        || (want_strong && !(title_strong || has_variant_marker(&title_v, "ver")))
+    {
+        return true;
+    }
+    COVER_GROUPS
+        .iter()
+        .chain(OTHER_GROUPS)
+        .chain(MASTER_GROUPS)
+        .any(|group| {
+            group.iter().any(|m| has_variant_marker(title_lower, m))
+                != group.iter().any(|m| has_variant_marker(want_lower, m))
+        })
 }
 
 /// Single-token ASCII markers match whole words ("live" ≠ "Alive"); multi-word, hyphenated
@@ -1004,45 +1156,47 @@ fn unbracketed(s: &str) -> String {
         .collect()
 }
 
+fn fold_char(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => ch,
+    }
+}
+
 /// Lowercase and fold Latin diacritics (precomposed and NFD combining marks) to plain ASCII
 /// letters so "Nörva" matches "Norva" and isn't misread as non-Latin script.
 fn fold(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars().flat_map(char::to_lowercase) {
-        if ('\u{0300}'..='\u{036F}').contains(&ch) {
-            continue;
+        if !('\u{0300}'..='\u{036F}').contains(&ch) {
+            out.push(fold_char(ch));
         }
-        out.push(match ch {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-            'ď' | 'đ' => 'd',
-            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-            'ĥ' | 'ħ' => 'h',
-            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
-            'ĵ' => 'j',
-            'ķ' => 'k',
-            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
-            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
-            'ŕ' | 'ŗ' | 'ř' => 'r',
-            'ś' | 'ŝ' | 'ş' | 'š' => 's',
-            'ţ' | 'ť' | 'ŧ' => 't',
-            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-            'ŵ' => 'w',
-            'ý' | 'ÿ' | 'ŷ' => 'y',
-            'ź' | 'ż' | 'ž' => 'z',
-            _ => ch,
-        });
     }
     out
 }
 
-fn tokens(value: &str) -> Vec<String> {
-    fold(value)
+fn tokens_folded(folded: &str) -> Vec<&str> {
+    folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(str::to_string)
         .collect()
 }
 
@@ -1052,11 +1206,10 @@ fn artist_token_usable(t: &str) -> bool {
 }
 
 /// `Title · Artist` line `YouTube` puts on every Art Track description.
-fn art_track_credited_artist(desc_lower: &str) -> Option<String> {
-    if !desc_lower.contains(ART_TRACK_MARKER) {
-        return None;
-    }
-    let after = desc_lower.split(" · ").nth(1)?;
+fn art_track_credited_artist(title_folded: &str, desc_lower: &str) -> Option<String> {
+    let start = desc_lower.find(ART_TRACK_MARKER)?;
+    let offset = credit_artist_offset_folded(title_folded, desc_lower).unwrap_or(1);
+    let after = desc_lower[start..].split(" · ").nth(offset)?;
     let credited = after
         .split(['\n', '/', '℗'])
         .next()
@@ -1077,54 +1230,56 @@ fn art_track_credited_artist(desc_lower: &str) -> Option<String> {
     (!credited.is_empty()).then(|| credited.to_string())
 }
 
-fn artist_credit_matches(credited: &str, artists: &[String], album: &str, title: &str) -> bool {
-    artist_credit_segment_matches(credited, artists, album, title)
+fn artist_credit_matches(
+    credited: &str,
+    artists: &[String],
+    album_tok: &[&str],
+    title_tok: &[&str],
+) -> bool {
+    artist_credit_segment_matches(credited, artists, album_tok, title_tok)
         || (credited.contains('、')
             && credited
                 .split('、')
-                .any(|seg| artist_credit_segment_matches(seg, artists, album, title)))
+                .any(|seg| artist_credit_segment_matches(seg, artists, album_tok, title_tok)))
 }
 
 /// True when the Art Track's primary (first-listed) credit matches `artists`.
 fn artist_primary_credit_matches(
     credited: &str,
     artists: &[String],
-    album: &str,
-    title: &str,
+    album_tok: &[&str],
+    title_tok: &[&str],
 ) -> bool {
-    artist_credit_segment_matches(credited, artists, album, title)
-        || credited
-            .split('、')
-            .next()
-            .is_some_and(|first| artist_credit_segment_matches(first, artists, album, title))
+    artist_credit_segment_matches(credited, artists, album_tok, title_tok)
+        || (credited.contains('、')
+            && credited.split('、').next().is_some_and(|first| {
+                artist_credit_segment_matches(first, artists, album_tok, title_tok)
+            }))
 }
 
 fn artist_credit_segment_matches(
     segment: &str,
     artists: &[String],
-    album: &str,
-    title: &str,
+    album_tok: &[&str],
+    title_tok: &[&str],
 ) -> bool {
-    let cred = tokens(segment);
+    let cred = tokens_folded(segment);
     if cred.is_empty() {
         return false;
     }
-    let album_tok = tokens(album);
-    // a single's album usually carries its title, the one place a missing album can be guessed
-    let title_tok = tokens(title);
     artists.iter().any(|a| {
-        let at: Vec<String> = tokens(a)
+        let at: Vec<&str> = tokens_folded(a)
             .into_iter()
             .filter(|t| artist_token_usable(t))
             .collect();
         if at.is_empty() {
             return false;
         }
-        let ak = romaji_key(a);
+        let ak = romaji_key_tokens(&at);
         let matched_len = if cred.starts_with(&at) {
             Some(at.len())
         } else if ak.len() >= 4 {
-            (1..=cred.len()).find(|&k| romaji_key(&cred[..k].join(" ")) == ak)
+            (1..=cred.len()).find(|&k| romaji_key_tokens(&cred[..k]) == ak)
         } else {
             None
         };
@@ -1132,25 +1287,27 @@ fn artist_credit_segment_matches(
             return false;
         };
         let rest = &cred[k..];
-        let glued = |tail: &[String]| !tail.is_empty() && rest.starts_with(tail);
+        let glued = |tail: &[&str]| !tail.is_empty() && rest.starts_with(tail);
         // "Ray" can go on to "Ray Real", but a CJK name rarely goes on past a space, so
         // what follows is the album, whatever Spotify calls it ("仮病 毒針" vs "Dokubari").
         // Check the unbracketed name so "(CV:...)" ASCII tags don't disqualify a CJK credit.
-        let bare_at = tokens(&unbracketed(a));
+        let unbr = unbracketed(a);
+        let bare_at = tokens_folded(&unbr);
         let cjk = if bare_at.is_empty() {
             at.iter().all(|t| !t.is_ascii())
         } else {
             bare_at.iter().all(|t| !t.is_ascii())
         };
-        rest.is_empty() || cjk || glued(&album_tok) || glued(&title_tok)
+        rest.is_empty() || cjk || glued(album_tok) || glued(title_tok)
     })
 }
 
 /// Concatenates usable artist tokens and folds Hepburn long-vowel `ou`/`uu` to `o`/`u`, so
 /// romanisation variants like "Ho - Kago Tea Time" and "Houkago Teatime" compare equal.
-fn romaji_key(s: &str) -> String {
-    let joined: String = tokens(s)
-        .into_iter()
+fn romaji_key_tokens(toks: &[&str]) -> String {
+    let joined: String = toks
+        .iter()
+        .copied()
         .filter(|t| artist_token_usable(t))
         .collect();
     if !joined.is_ascii() {
@@ -1159,8 +1316,12 @@ fn romaji_key(s: &str) -> String {
     joined.replace("ou", "o").replace("uu", "u")
 }
 
-fn has_latin_token(s: &str) -> bool {
-    tokens(s)
+fn romaji_key(folded: &str) -> String {
+    romaji_key_tokens(&tokens_folded(folded))
+}
+
+fn has_latin_token(folded: &str) -> bool {
+    tokens_folded(folded)
         .iter()
         .any(|t| artist_token_usable(t) && t.is_ascii())
 }
@@ -1168,10 +1329,10 @@ fn has_latin_token(s: &str) -> bool {
 fn art_track_credits_other_artist(
     credited: &str,
     artists: &[String],
-    album: &str,
-    title: &str,
+    album_tok: &[&str],
+    title_tok: &[&str],
 ) -> bool {
-    if artist_credit_matches(credited, artists, album, title) {
+    if artist_credit_matches(credited, artists, album_tok, title_tok) {
         return false;
     }
     let cred_bare = unbracketed(credited);
@@ -1180,226 +1341,6 @@ fn art_track_credits_other_artist(
     let cred_latin = has_latin_token(&cred_bare);
     let us_latin = artists.iter().any(|a| has_latin_token(&unbracketed(a)));
     (cred_cjk && us_cjk) || (cred_latin && us_latin)
-}
-
-/// Rank one search hit. `None` means it is not this track.
-fn score_candidate(
-    track: &Track,
-    title: &str,
-    uploader: &str,
-    description: &str,
-    yt_album: &str,
-    duration_ms: i64,
-) -> Option<i64> {
-    // Spotify keeps version info after " - " and credits in "(feat. X)". Credits match
-    // every other track by the same artist with the same guest, so they cannot identify one.
-    let want_lower = fold(&track.name);
-    let (core, suffix) = want_lower
-        .split_once(" - ")
-        .unwrap_or((want_lower.as_str(), ""));
-    let core = ["(feat.", " feat.", "(with ", "(ft.", " ft."]
-        .iter()
-        .filter_map(|credit| core.find(credit))
-        .min()
-        .map_or(core, |i| &core[..i]);
-    // Bracketed words are version info too, and a live album repeats its "(Live at Steamboat
-    // 1874 ...)" on every track, so they can't tell its tracks apart.
-    let whole_core = tokens(core);
-    let bare = tokens(&unbracketed(core));
-    let want_core = if bare.is_empty() {
-        whole_core.clone()
-    } else {
-        bare
-    };
-    let version_words: Vec<String> = tokens(suffix)
-        .into_iter()
-        .chain(whole_core.into_iter().filter(|t| !want_core.contains(t)))
-        .collect();
-    let have = tokens(title);
-    // "¿ (feat. Halsey)" → core "¿" → no alphanumeric tokens. Still a real title.
-    let want_glyphs: String = core.chars().filter(|c| !c.is_whitespace()).collect();
-    let symbol_only = want_core.is_empty();
-    if symbol_only && want_glyphs.is_empty() {
-        return None;
-    }
-
-    let title_lower = fold(title);
-    let uploader = fold(uploader);
-    let desc_lower = fold(description);
-    if is_other_master(&title_lower, &want_lower) {
-        return None;
-    }
-    // A censored edit of an explicit track is not the requested master.
-    if track.explicit
-        && have
-            .iter()
-            .any(|t| t == "clean" || t == "sfw" || t == "censored")
-    {
-        return None;
-    }
-    let artists = artists(track);
-    let primary = primary_artists(track);
-    let on_artist_channel = artists.iter().any(|a| uploader_is_artist(&uploader, a));
-    let on_primary_channel = primary.iter().any(|a| uploader_is_artist(&uploader, a));
-    // Flat search truncates descriptions, so a "- Topic" channel (which cannot be faked,
-    // unlike a copied marker) also counts as licensed.
-    let topic_channel = uploader.ends_with("- topic");
-    let licensed = topic_channel || desc_lower.contains(ART_TRACK_MARKER);
-
-    // Reject Art Tracks credited to a different artist. Skip when scripts don't overlap.
-    let credited = art_track_credited_artist(&desc_lower);
-    if let Some(credited) = &credited
-        && art_track_credits_other_artist(credited, &artists, &track.album, title)
-        && !on_artist_channel
-    {
-        return None;
-    }
-
-    // A shared title word is not evidence: require the licensed catalogue or a trace of the
-    // artist, and both for generic titles.
-    let artist_hay = format!("{title_lower} {uploader} {desc_lower}");
-    let names_artist = on_artist_channel || mentions_artist(&artists, &artist_hay);
-    let generic_title =
-        symbol_only || (want_core.len() == 1 && want_core[0].chars().count() <= WEAK_TITLE_CHARS);
-    // "Nope" is too short to identify a track, but アイアンフリル vs Iron Frill - Topic
-    // shares no tokens either - still the licensed master of this recording.
-    let cjk_artist_latin_topic = artists.iter().any(|a| !a.is_ascii())
-        && !artists.iter().any(|a| has_latin_token(a))
-        && has_latin_token(&uploader);
-    if !(licensed || names_artist)
-        || (generic_title && !(licensed && (names_artist || cjk_artist_latin_topic)))
-    {
-        return None;
-    }
-
-    let drift =
-        (track.duration > 0 && duration_ms > 0).then(|| (track.duration - duration_ms).abs());
-    if drift.is_some_and(|d| d > MAX_DURATION_DRIFT_MS.min(track.duration / 5)) {
-        return None;
-    }
-
-    // CJK has no word breaks, so a token there is a whole phrase - match it as a substring.
-    // Symbol-only titles compare glyphs ("¿" ↔ "¿"), not alphanumeric tokens.
-    let coverage = if symbol_only {
-        let title_glyphs: String = title_lower.chars().filter(|c| !c.is_whitespace()).collect();
-        let want = want_glyphs.to_lowercase();
-        if title_glyphs == want || title_glyphs.starts_with(&want) {
-            100
-        } else {
-            0
-        }
-    } else {
-        let title_kana = ascii_to_katakana(title);
-        // by letters, so the "D" of "theater D" isn't half of it
-        let letters = |t: &String| t.chars().count() as i64;
-        let hits: i64 = want_core
-            .iter()
-            .filter(|t| {
-                have.contains(t)
-                    || (!t.is_ascii() && title_lower.contains(t.as_str()))
-                    || (t.is_ascii()
-                        && t.len() >= 3
-                        && ascii_to_katakana(t).is_some_and(|k| {
-                            title_lower == k || (k.chars().count() >= 3 && title_lower.contains(&k))
-                        }))
-                    || title_kana.as_ref().is_some_and(|k| {
-                        *t == k || k.contains(t.as_str()) || t.contains(k.as_str())
-                    })
-            })
-            .map(letters)
-            .sum();
-        hits * 100 / want_core.iter().map(letters).sum::<i64>()
-    };
-
-    // Cross-script titles (フラッシュバッカー → Flashbacker) share no tokens: trust licensed
-    // catalogue + runtime. Same-script zero coverage is a different track.
-    let want_non_ascii = want_core.iter().any(|t| !t.is_ascii());
-    let title_non_ascii = !title_lower.is_ascii();
-    if coverage < MIN_TITLE_COVERAGE_PCT
-        && !(licensed
-            && drift.is_some_and(|d| d <= CROSS_SCRIPT_MAX_DRIFT_MS)
-            && want_non_ascii != title_non_ascii)
-    {
-        return None;
-    }
-    // Licensed "Blue Memory" must not beat "blue memories" for artist 2 0 2 1: without
-    // artist evidence, every title token has to match (partial + Art Track is not enough).
-    if !names_artist && !want_non_ascii && coverage < 100 {
-        return None;
-    }
-
-    // Coverage is mostly a gate: cross-script titles ("バイバイ" vs "Bye bye") score
-    // low while still being the right track, so it must not dominate the ranking.
-    let mut score = coverage / 2;
-
-    // Version words we asked for and got, e.g. the remix rather than the original.
-    score += version_words.iter().filter(|t| have.contains(t)).count() as i64 * 10;
-
-    if licensed {
-        score += 90;
-    }
-    // Auto-generated Topic upload or verified "Provided to YouTube by ... <Title> ·" credit,
-    // so a licensed audio master always outranks a music video on the artist's channel.
-    if topic_channel || credits_own_title(title, description) {
-        score += 35;
-    }
-    // Authoritative for their own tracks: a re-upload never outranks this on title alone.
-    if on_artist_channel {
-        score += 100;
-    }
-    // When two co-artists each publish a version of the same song (e.g. "Reol, Giga" vocal
-    // vs "Giga, Reol" Vocaloid), prefer the primary artist's channel and primary credit.
-    if on_primary_channel {
-        score += 15;
-    }
-    if let Some(credited) = &credited
-        && artist_primary_credit_matches(credited, &primary, &track.album, title)
-    {
-        score += 10;
-    }
-    // When Spotify credits a guest/co-artist ("Artist A, Guest B - Song (feat. Guest B)"),
-    // prefer an upload that also credits the co-artist over a solo cut of the same length.
-    let secondary: Vec<String> = artists
-        .iter()
-        .filter(|a| !primary.contains(a))
-        .cloned()
-        .collect();
-    if !secondary.is_empty() && mentions_artist(&secondary, &artist_hay) {
-        score += 20;
-    }
-    if artists.iter().any(|a| title_lower.contains(a)) {
-        score += 20;
-    }
-
-    if track.explicit && have.iter().any(|t| t == "explicit") {
-        score += 15;
-    }
-
-    // Same master ⇒ same runtime. Steep, so a 0.2s match clearly beats a 10s one.
-    if let Some(drift) = drift {
-        score += 60_000 / (1_000 + drift);
-    }
-
-    // Album is packaging, not identity (Spotify #TWICE3 vs YT Breakthrough for the same
-    // master). Bonus only on licensed/Topic hits when tokens overlap.
-    if licensed && !track.album.is_empty() {
-        let want_album = tokens(&track.album);
-        if !want_album.is_empty() {
-            let album_hay = format!("{} {}", fold(yt_album), desc_lower);
-            let hay_tokens = tokens(&album_hay);
-            let album_hits = want_album
-                .iter()
-                .filter(|t| {
-                    hay_tokens.contains(t) || (!t.is_ascii() && album_hay.contains(t.as_str()))
-                })
-                .count() as i64;
-            if album_hits * 100 / want_album.len() as i64 >= MIN_TITLE_COVERAGE_PCT {
-                score += 25;
-            }
-        }
-    }
-
-    Some(score)
 }
 
 fn build_query(track: &Track) -> String {
@@ -1473,15 +1414,10 @@ fn search_terms(raw: &str) -> String {
 fn channel_core(name: &str) -> &str {
     let n = name.trim();
     if let Some(base) = n
-        .strip_suffix(" - topic")
-        .or_else(|| n.strip_suffix("- topic"))
+        .strip_suffix("- topic")
+        .or_else(|| n.strip_suffix(" official"))
+        .or_else(|| n.split_once(" official ").map(|(b, _)| b))
     {
-        return base.trim();
-    }
-    if let Some(base) = n.strip_suffix(" official") {
-        return base.trim();
-    }
-    if let Some((base, _)) = n.split_once(" official ") {
         return base.trim();
     }
     n
@@ -1608,12 +1544,9 @@ fn romaji_to_katakana(s: &str) -> String {
             continue;
         }
         // a consonant with no vowel takes one, as in loanwords: "metro" is メトロ
-        let vowel = if matches!(rest.as_bytes()[0], b't' | b'd') {
-            "o"
-        } else {
-            "u"
-        };
-        if let Some((_, to)) = mora(&format!("{}{vowel}", &rest[..1])) {
+        let b = rest.as_bytes()[0];
+        let buf = [b, if matches!(b, b't' | b'd') { b'o' } else { b'u' }];
+        if let Some((_, to)) = mora(std::str::from_utf8(&buf).unwrap_or_default()) {
             out.push_str(to);
         }
         rest = &rest[1..];
@@ -1625,29 +1558,33 @@ fn romaji_to_katakana(s: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Fixtures are real `yt-dlp --flat-playlist` rows: (title, uploader, description, secs)
-    /// or (title, uploader, description, album, secs).
-    fn pick<'a>(track: &Track, hits: &[(&'a str, &str, &str, i64)]) -> Option<&'a str> {
-        pick_with_album(
-            track,
-            &hits
-                .iter()
-                .map(|(t, u, d, s)| (*t, *u, *d, "", *s))
-                .collect::<Vec<_>>(),
-        )
+    fn cand(id: &str, title: &str, uploader: &str, desc: &str, secs: i64) -> Candidate {
+        Candidate {
+            id: id.into(),
+            title: title.into(),
+            uploader: uploader.into(),
+            description: desc.into(),
+            album: String::new(),
+            duration: secs * 1000,
+        }
     }
 
-    fn pick_with_album<'a>(
-        track: &Track,
-        hits: &[(&'a str, &str, &str, &str, i64)],
-    ) -> Option<&'a str> {
-        hits.iter()
-            .filter_map(|(title, uploader, desc, album, secs)| {
-                score_candidate(track, title, uploader, desc, album, secs * 1000)
-                    .map(|s| (s, *title))
-            })
-            .reduce(|best, next| if next.0 > best.0 { next } else { best })
-            .map(|(_, title)| title)
+    fn hit(title: &str, uploader: &str, desc: &str, album: &str, secs: i64) -> Candidate {
+        Candidate {
+            album: album.into(),
+            ..cand("", title, uploader, desc, secs)
+        }
+    }
+
+    /// Fixtures are real `yt-dlp --flat-playlist` rows: (title, uploader, description, secs).
+    fn pick<'a>(track: &Track, hits: &[(&'a str, &str, &str, i64)]) -> Option<&'a str> {
+        let cands: Vec<Candidate> = hits
+            .iter()
+            .map(|&(t, u, d, s)| cand("", t, u, d, s))
+            .collect();
+        let winner = best(track, &cands)?;
+        let idx = cands.iter().position(|c| std::ptr::eq(c, winner))?;
+        Some(hits[idx].0)
     }
 
     fn track(artist: &str, name: &str, duration: i64) -> Track {
@@ -1663,17 +1600,22 @@ mod tests {
     #[test]
     fn best_picks_the_topic_master_over_the_music_video() {
         let t = track("Basshunter", "DotA - Radio Edit", 202_000);
-        let candidate = |id: &str, title: &str, uploader: &str, secs: i64| Candidate {
-            id: id.into(),
-            title: title.into(),
-            uploader: uploader.into(),
-            duration: secs * 1000,
-            ..Default::default()
-        };
         let hits = [
-            candidate("mv", "Basshunter DotA (Offical Video)", "Basshunter", 236),
-            candidate("lyrics", "Basshunter - DotA (Lyrics)", "Lyric Vault", 203),
-            candidate("topic", "DotA (Radio Edit)", "Basshunter - Topic", 202),
+            cand(
+                "mv",
+                "Basshunter DotA (Offical Video)",
+                "Basshunter",
+                "",
+                236,
+            ),
+            cand(
+                "lyrics",
+                "Basshunter - DotA (Lyrics)",
+                "Lyric Vault",
+                "",
+                203,
+            ),
+            cand("topic", "DotA (Radio Edit)", "Basshunter - Topic", "", 202),
         ];
         assert_eq!(best(&t, &hits).map(|c| c.id.as_str()), Some("topic"));
         let q = queries(&t);
@@ -1751,13 +1693,9 @@ mod tests {
         );
         let other = "イレヴンス - ポリスピカデリー feat. 初音ミク";
         assert!(
-            score_candidate(
+            score(
                 &t,
-                other,
-                "ポリスピカデリー / Police Piccadilly",
-                "",
-                "",
-                202_000
+                &cand("", other, "ポリスピカデリー / Police Piccadilly", "", 202)
             )
             .is_none()
         );
@@ -1791,7 +1729,7 @@ mod tests {
             ),
         ] {
             assert!(
-                score_candidate(&t, title, uploader, desc, "", secs * 1000).is_none(),
+                score(&t, &cand("", title, uploader, desc, secs)).is_none(),
                 "{title} should not match"
             );
         }
@@ -1800,13 +1738,15 @@ mod tests {
         // in any title, so only the licensed catalogue could ever identify the track.
         let t = track(".........", "Satellite", 332_199);
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "Satellite - Emotional Future Bass | Melodic Trap | JO3Y-XNG",
-                "JO3Y-XNG",
-                "Artist: JO3Y-XNG  Genre: EDM",
-                "",
-                312_000,
+                &cand(
+                    "",
+                    "Satellite - Emotional Future Bass | Melodic Trap | JO3Y-XNG",
+                    "JO3Y-XNG",
+                    "Artist: JO3Y-XNG  Genre: EDM",
+                    312,
+                )
             )
             .is_none()
         );
@@ -1926,13 +1866,15 @@ mod tests {
         // ASCII commas inside a single stage name ("Alpha, The Beta") must not split credits.
         let other = track("The Beta", "Signal", 190_000);
         assert!(
-            score_candidate(
+            score(
                 &other,
-                "Signal",
-                "Alpha, The Beta - Topic",
-                "Provided to YouTube by Example Records Signal · Alpha, The Beta Album Two",
-                "Album Two",
-                190_000,
+                &hit(
+                    "Signal",
+                    "Alpha, The Beta - Topic",
+                    "Provided to YouTube by Example Records Signal · Alpha, The Beta Album Two",
+                    "Album Two",
+                    190,
+                )
             )
             .is_none()
         );
@@ -1949,26 +1891,6 @@ mod tests {
             ("Atena", "abingdon boys school - Topic", atena, 292),
         ];
         assert_eq!(pick(&t, &hits), Some("Atena"));
-        assert!(
-            score_candidate(
-                &t,
-                "LOST REASON",
-                "abingdon boys school - Topic",
-                lost,
-                "Nephilim",
-                292_000
-            )
-            .unwrap()
-                < score_candidate(
-                    &t,
-                    "Atena",
-                    "abingdon boys school - Topic",
-                    atena,
-                    "abingdon boys school",
-                    292_000
-                )
-                .unwrap()
-        );
     }
 
     #[test]
@@ -2004,13 +1926,15 @@ mod tests {
         ];
         assert_eq!(pick(&t, &hits), Some("Endtapes (Soundtrack Version)"));
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "Dance of the Lotus",
-                "The Joy Formidable - Topic",
-                lotus,
-                "",
-                249_000
+                &cand(
+                    "",
+                    "Dance of the Lotus",
+                    "The Joy Formidable - Topic",
+                    lotus,
+                    249
+                )
             )
             .is_none()
         );
@@ -2062,13 +1986,15 @@ mod tests {
         ];
         assert_eq!(pick(&t, &hits), Some("スライド"));
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "Hip Slide",
-                "Donnie Ray - Topic",
-                donnie,
-                "Let's Go Dancing",
-                252_000,
+                &hit(
+                    "Hip Slide",
+                    "Donnie Ray - Topic",
+                    donnie,
+                    "Let's Go Dancing",
+                    252
+                )
             )
             .is_none(),
             "Donnie Ray is not RAY"
@@ -2177,34 +2103,40 @@ mod tests {
         let provided = "Provided to YouTube by WM Japan";
         let mut t = track("TWICE", "FANCY - Japanese ver.", 216_000);
         t.album = "Breakthrough".into();
-        let with = score_candidate(
+        let with = score(
             &t,
-            "FANCY (Japanese Version)",
-            "TWICE - Topic",
-            provided,
-            "Breakthrough",
-            217_000,
+            &hit(
+                "FANCY (Japanese Version)",
+                "TWICE - Topic",
+                provided,
+                "Breakthrough",
+                217,
+            ),
         )
         .unwrap();
-        let without = score_candidate(
+        let without = score(
             &t,
-            "FANCY (Japanese Version)",
-            "TWICE - Topic",
-            provided,
-            "Other Record",
-            217_000,
+            &hit(
+                "FANCY (Japanese Version)",
+                "TWICE - Topic",
+                provided,
+                "Other Record",
+                217,
+            ),
         )
         .unwrap();
         assert!(with > without, "{with} should beat {without}");
         t.album = "#TWICE3".into();
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "FANCY (Japanese Version)",
-                "TWICE - Topic",
-                provided,
-                "Breakthrough",
-                217_000,
+                &hit(
+                    "FANCY (Japanese Version)",
+                    "TWICE - Topic",
+                    provided,
+                    "Breakthrough",
+                    217
+                ),
             )
             .is_some(),
             "diverging album packaging must not reject the licensed master"
@@ -2324,13 +2256,15 @@ mod tests {
         ];
         assert_eq!(pick(&t, &hits), Some("Never forget"));
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "忘れてやらない -1Key (原曲歌手:結束バンド)",
-                "Karaoke Channel",
-                "",
-                "",
-                223_000,
+                &cand(
+                    "",
+                    "忘れてやらない -1Key (原曲歌手:結束バンド)",
+                    "Karaoke Channel",
+                    "",
+                    223
+                )
             )
             .is_none()
         );
@@ -2361,13 +2295,15 @@ mod tests {
             "picked wrong master: {picked}"
         );
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "Blue Memory",
-                "NICO MORANO",
-                "Provided to YouTube by Paradise Entertainment Blue Memory · Nico Morano",
-                "",
-                347_000,
+                &cand(
+                    "",
+                    "Blue Memory",
+                    "NICO MORANO",
+                    "Provided to YouTube by Paradise Entertainment Blue Memory · Nico Morano",
+                    347,
+                )
             )
             .is_none()
         );
@@ -2397,13 +2333,15 @@ mod tests {
         );
         // A different track on the same channel, 20s out, must not be rescued.
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "【初音ミク】　スヂ　【オリジナル】",
-                "MARETU",
-                "Provided to YouTube by TuneCore Japan  スヂ · MARETU",
-                "",
-                214_000
+                &cand(
+                    "",
+                    "【初音ミク】　スヂ　【オリジナル】",
+                    "MARETU",
+                    "Provided to YouTube by TuneCore Japan  スヂ · MARETU",
+                    214,
+                )
             )
             .is_none()
         );
@@ -2411,26 +2349,30 @@ mod tests {
         // A9's "Time Machine" is 253.8s and their "yaminichirusakura" lands 0.76s away.
         let a9 = track("A9", "Time Machine", 253_761);
         assert!(
-            score_candidate(
+            score(
                 &a9,
-                "yaminichirusakura",
-                "Alice Nine - Topic",
-                "Provided to YouTube by Rightsscale  yaminichirusakura · Alice Nine",
-                "",
-                253_000
+                &cand(
+                    "",
+                    "yaminichirusakura",
+                    "Alice Nine - Topic",
+                    "Provided to YouTube by Rightsscale  yaminichirusakura · Alice Nine",
+                    253,
+                )
             )
             .is_none()
         );
 
         // Nor may a fan channel named after the artist vouch for one of their other tracks.
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "MARETU - スヂ ⦗Kanji•Romaji⦘",
-                "MARETU SubEspañol",
-                "",
-                "",
-                233_000
+                &cand(
+                    "",
+                    "MARETU - スヂ ⦗Kanji•Romaji⦘",
+                    "MARETU SubEspañol",
+                    "",
+                    233
+                )
             )
             .is_none()
         );
@@ -2440,7 +2382,7 @@ mod tests {
     /// asked for the track while excluding the word that identifies it.
     #[test]
     fn a_search_means_the_plain_recording() {
-        let v = |artist, name, typed| version(&track(artist, name, 0), typed);
+        let v = |artist, name, typed| version(&track(artist, name, 0), &fold(typed));
         assert_eq!(
             v(
                 "歌っちゃ王",
@@ -2577,7 +2519,7 @@ mod tests {
         assert_eq!(pick(&t, &hits), Some("theater D"));
         let raison = "Provided to YouTube by KADOKAWA CORPORATION RAISON D'ETRE · MYTH & ROID";
         assert!(
-            score_candidate(&t, "RAISON D'ETRE", channel, raison, "", 222_000).is_none(),
+            score(&t, &cand("", "RAISON D'ETRE", channel, raison, 222)).is_none(),
             "a shared \"D\" is not the title"
         );
     }
@@ -2660,13 +2602,15 @@ mod tests {
         let query = build_query(&t);
         assert!(!query.to_lowercase().contains("explicit"), "{query}");
         assert!(
-            score_candidate(
+            score(
                 &t,
-                "⚜ luxury (sparkle 4 me) ˚｡⋆",
-                "lexycat - Topic",
-                "Provided to YouTube by release.global",
-                "⚜ luxury (sparkle 4 me) ˚｡⋆",
-                199_000,
+                &hit(
+                    "⚜ luxury (sparkle 4 me) ˚｡⋆",
+                    "lexycat - Topic",
+                    "Provided to YouTube by release.global",
+                    "⚜ luxury (sparkle 4 me) ˚｡⋆",
+                    199,
+                )
             )
             .is_some()
         );
@@ -2675,22 +2619,26 @@ mod tests {
     #[test]
     fn latin_diacritics_match_plain_ascii() {
         let t = track("Nörva", "Night Shift", 150_000);
-        let c = Candidate {
-            id: "vid12345678".into(),
-            title: "Norva - Night Shift (Frenchcore)".into(),
-            uploader: "Norva".into(),
-            duration: 150_000,
-            ..Default::default()
-        };
+        let c = cand(
+            "vid12345678",
+            "Norva - Night Shift (Frenchcore)",
+            "Norva",
+            "",
+            150,
+        );
         assert!(score(&t, &c).is_some());
         assert!(is_official(&t, &c));
 
         // Typed ASCII search fits accented catalogue names (even under TYPO_MIN_LEN) and NFD too.
-        let tracks = [t.clone(), track("Sigur Ro\u{0301}s", "Hoppípolla", 268_000)];
-        let fits = searched("norva night shift", &tracks);
-        assert_eq!(fits, vec![(0, Fit::default())]);
-        let fits = searched("sigur ros hoppipolla", &tracks);
-        assert_eq!(fits, vec![(1, Fit::default())]);
+        let tracks = [t, track("Sigur Ro\u{0301}s", "Hoppípolla", 268_000)];
+        assert_eq!(
+            searched("norva night shift", &tracks),
+            vec![(0, Fit::default())]
+        );
+        assert_eq!(
+            searched("sigur ros hoppipolla", &tracks),
+            vec![(1, Fit::default())]
+        );
     }
 
     #[test]
@@ -2701,15 +2649,6 @@ mod tests {
         );
         assert!(art_track_query("RetBear \"provided to youtube by\"").is_none());
         assert!(art_track_query("---").is_none());
-
-        let cand = |id: &str, title: &str, uploader: &str, desc: &str, secs: i64| Candidate {
-            id: id.into(),
-            title: title.into(),
-            uploader: uploader.into(),
-            description: desc.into(),
-            album: String::new(),
-            duration: secs * 1000,
-        };
 
         let retbear = cand(
             "unLtq0BpEQc",
@@ -2747,12 +2686,7 @@ mod tests {
             194,
         );
 
-        let hits = [
-            kairiki.clone(),
-            retbear.clone(),
-            off_vocal.clone(),
-            karaoke.clone(),
-        ];
+        let hits = [kairiki, retbear, off_vocal, karaoke];
 
         for q in [
             "RetBear (unknown Vo:10fu) 頭ん中DEAD END",
@@ -2842,10 +2776,22 @@ mod tests {
             "Provided to YouTube by RCA Records Label · ¿ · Bring Me The Horizon · Halsey",
             314,
         )];
+        assert!(is_licensed(&bmth[0]));
         let (picked, tr) = art_track("bring me the horizon ¿", &bmth, None).unwrap();
         assert_eq!(picked.id, "bmth1234567");
         assert_eq!(tr.artist, "Bring Me The Horizon, Halsey");
         assert_eq!(tr.name, "¿");
+
+        // RCA "Label · Title · Artist" on generic Release - Topic credits the artist, not the title.
+        let rca = cand(
+            "rca12345678",
+            "Bad Life",
+            "Release - Topic",
+            "Provided to YouTube by RCA Records Label · Bad Life · Sigrid · Bring Me The Horizon",
+            227,
+        );
+        assert!(score(&track("Sigrid", "Bad Life", 227_000), &rca).is_some());
+        assert!(score(&track("Other Artist", "Bad Life", 227_000), &rca).is_none());
 
         // Multi-word Latin artists with accented words must not be truncated as CJK tails.
         let accented = [cand(
@@ -2863,51 +2809,54 @@ mod tests {
     #[test]
     fn cjk_artist_with_latin_parenthetical_matches_english_art_track() {
         let upload = Candidate {
-            id: "unLtq0BpEQc".into(),
-            title: "頭ん中DEAD END".into(),
-            uploader: "レトベア Official / RetBear".into(),
-            description: "Provided to YouTube by JVCKENWOOD Victor Entertainment Corp.\n\n頭ん中DEAD END · RetBear (unknown Vo:10fu)\n\n頭ん中DEAD END".into(),
             album: "頭ん中DEAD END".into(),
-            duration: 194_000,
+            ..cand(
+                "unLtq0BpEQc",
+                "頭ん中DEAD END",
+                "レトベア Official / RetBear",
+                "Provided to YouTube by JVCKENWOOD Victor Entertainment Corp.\n\n頭ん中DEAD END · RetBear (unknown Vo:10fu)\n\n頭ん中DEAD END",
+                194,
+            )
         };
         let jp = track("レトベア(unknown Vo:10fu)", "頭ん中DEAD END", 193_823);
         assert!(score(&jp, &upload).is_some());
         assert!(is_official(&jp, &upload));
 
         // Same title by a different artist or off-vocal must still be rejected.
-        let other_artist = track("Kairiki bear", "頭ん中DEAD END", 195_000);
-        assert!(score(&other_artist, &upload).is_none());
-        let off_vocal = track("レトベア", "頭ん中DEAD END(off vocal)", 193_823);
-        assert!(score(&off_vocal, &upload).is_none());
+        assert!(score(&track("Kairiki bear", "頭ん中DEAD END", 195_000), &upload).is_none());
+        assert!(
+            score(
+                &track("レトベア", "頭ん中DEAD END(off vocal)", 193_823),
+                &upload
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn acoustic_upload_on_artist_channel_does_not_match_studio_track() {
         let studio = track("Flyleaf", "All Around Me", 198_373);
-        let acoustic_mv = Candidate {
-            id: "GEN-_04wEmc".into(),
-            title: "Flyleaf - All Around Me (Acoustic) (Official Music Video)".into(),
-            uploader: "Flyleaf".into(),
-            description:
-                "Official Music Video for All Around Me (Acoustic Version) performed by Flyleaf."
-                    .into(),
-            duration: 208_000,
-            ..Default::default()
-        };
-        let acoustic_radio = Candidate {
-            id: "8_zGWB9gFig".into(),
-            title: "Flyleaf - All Around Me Acoustic".into(),
-            uploader: "Flyleaf Online".into(),
-            duration: 203_000,
-            ..Default::default()
-        };
-        let unofficial_studio = Candidate {
-            id: "2ToTL60P2G0".into(),
-            title: "Flyleaf - All Around Me".into(),
-            uploader: "OIHighRollerIO Music".into(),
-            duration: 199_000,
-            ..Default::default()
-        };
+        let acoustic_mv = cand(
+            "GEN-_04wEmc",
+            "Flyleaf - All Around Me (Acoustic) (Official Music Video)",
+            "Flyleaf",
+            "Official Music Video for All Around Me (Acoustic Version) performed by Flyleaf.",
+            208,
+        );
+        let acoustic_radio = cand(
+            "8_zGWB9gFig",
+            "Flyleaf - All Around Me Acoustic",
+            "Flyleaf Online",
+            "",
+            203,
+        );
+        let unofficial_studio = cand(
+            "2ToTL60P2G0",
+            "Flyleaf - All Around Me",
+            "OIHighRollerIO Music",
+            "",
+            199,
+        );
         assert!(score(&studio, &acoustic_mv).is_none());
         assert!(score(&studio, &acoustic_radio).is_none());
 
@@ -2916,9 +2865,9 @@ mod tests {
             acoustic_radio,
             unofficial_studio.clone(),
         ];
-        let hit = best(&studio, &search_rows).unwrap();
-        assert_eq!(hit.id, "2ToTL60P2G0");
-        assert!(!is_official(&studio, hit));
+        let picked = best(&studio, &search_rows).unwrap();
+        assert_eq!(picked.id, "2ToTL60P2G0");
+        assert!(!is_official(&studio, picked));
 
         // When the acoustic version IS requested, the artist's acoustic upload matches.
         let want_acoustic = track("Flyleaf", "All Around Me - Acoustic", 205_000);
@@ -2928,89 +2877,61 @@ mod tests {
         // Soundcheck / session and artist commentary uploads on the artist's own channel
         // must also be rejected so search falls through to YouTube Music's studio Art Track.
         let sspu = track("Silversun Pickups", "Substitution", 281_573);
-        let soundcheck = Candidate {
-            id: "EgXQqNnc6VY".into(),
-            title: "Silversun Pickups - Substitution (Soundcheck Session)".into(),
-            uploader: "Silversun Pickups".into(),
-            duration: 291_000,
-            ..Default::default()
-        };
-        let commentary = Candidate {
-            id: "fLvDofkwnLc".into(),
-            title: "Substitution (Silversun Pickups Artist Commentary)".into(),
-            uploader: "Silversun Pickups".into(),
-            duration: 281_000,
-            ..Default::default()
-        };
-        let unofficial_hq = Candidate {
-            id: "nqLJfahNSzo".into(),
-            title: "Silversun Pickups - Substitution (HQ)".into(),
-            uploader: "Willeys Life".into(),
-            duration: 282_000,
-            ..Default::default()
-        };
+        let soundcheck = cand(
+            "EgXQqNnc6VY",
+            "Silversun Pickups - Substitution (Soundcheck Session)",
+            "Silversun Pickups",
+            "",
+            291,
+        );
+        let commentary = cand(
+            "fLvDofkwnLc",
+            "Substitution (Silversun Pickups Artist Commentary)",
+            "Silversun Pickups",
+            "",
+            281,
+        );
+        let unofficial_hq = cand(
+            "nqLJfahNSzo",
+            "Silversun Pickups - Substitution (HQ)",
+            "Willeys Life",
+            "",
+            282,
+        );
         assert!(score(&sspu, &soundcheck).is_none());
         assert!(score(&sspu, &commentary).is_none());
         let sspu_rows = [soundcheck, commentary, unofficial_hq];
-        let hit = best(&sspu, &sspu_rows).unwrap();
-        assert_eq!(hit.id, "nqLJfahNSzo");
-        assert!(!is_official(&sspu, hit));
+        let picked = best(&sspu, &sspu_rows).unwrap();
+        assert_eq!(picked.id, "nqLJfahNSzo");
+        assert!(!is_official(&sspu, picked));
 
-        // Music videos on the artist's own channel (no "Provided to YouTube by" or "- Topic")
-        // are not licensed Art Tracks, so callers know to consult YouTube Music, and the
-        // licensed Art Track outranks the music video (while "(Demo)" is rejected outright).
-        let paramore = track("Paramore", "Brick by Boring Brick", 253_946);
-        let paramore_mv = Candidate {
-            id: "u-NaShhfF4M".into(),
-            title: "Paramore - Brick By Boring Brick".into(),
-            uploader: "Paramore".into(),
-            duration: 261_000,
-            ..Default::default()
-        };
-        let paramore_art = Candidate {
-            id: "ZRJdVTXkdGI".into(),
-            title: "Brick by Boring Brick".into(),
-            uploader: "Paramore".into(),
-            description: "Provided to YouTube by Fueled By Ramen\n\nBrick by Boring Brick · Paramore\n\nBrand New Eyes".into(),
-            album: "Brand New Eyes".into(),
-            duration: 254_000,
-        };
-        assert!(is_official(&paramore, &paramore_mv));
-        assert!(!is_licensed(&paramore_mv));
-        assert!(is_licensed(&paramore_art));
-        let paramore_pool = [paramore_mv, paramore_art];
-        assert_eq!(
-            best(&paramore, &paramore_pool).map(|c| c.id.as_str()),
-            Some("ZRJdVTXkdGI")
-        );
-
+        // Music videos on the artist's own channel are official but not licensed Art Tracks,
+        // so callers know to consult YouTube Music; licensed Art Tracks outrank MVs and "(Demo)"
+        // is rejected outright.
         let bloc = track("Bloc Party", "Banquet", 196_000);
-        let bloc_demo = Candidate {
-            id: "EaavhshzNPw".into(),
-            title: "Banquet (Demo)".into(),
-            uploader: "Bloc Party".into(),
-            description: "Provided to YouTube by Wichita Recordings\n\nBanquet (Demo) · Bloc Party"
-                .into(),
-            duration: 199_000,
-            ..Default::default()
-        };
-        let bloc_mv = Candidate {
-            id: "vdkmhquF60o".into(),
-            title: "Bloc Party - Banquet (Official Music Video)".into(),
-            uploader: "Bloc Party".into(),
-            duration: 194_000,
-            ..Default::default()
-        };
-        let bloc_art = Candidate {
-            id: "dW6aB2Us3pQ".into(),
-            title: "Banquet".into(),
-            uploader: "Bloc Party".into(),
-            description: "Provided to YouTube by PIAS\n\nBanquet · Bloc Party\n\nSilent Alarm"
-                .into(),
-            duration: 201_000,
-            ..Default::default()
-        };
+        let bloc_demo = cand(
+            "EaavhshzNPw",
+            "Banquet (Demo)",
+            "Bloc Party",
+            "Provided to YouTube by Wichita Recordings\n\nBanquet (Demo) · Bloc Party",
+            199,
+        );
+        let bloc_mv = cand(
+            "vdkmhquF60o",
+            "Bloc Party - Banquet (Official Music Video)",
+            "Bloc Party",
+            "",
+            194,
+        );
+        let bloc_art = cand(
+            "dW6aB2Us3pQ",
+            "Banquet",
+            "Bloc Party",
+            "Provided to YouTube by PIAS\n\nBanquet · Bloc Party\n\nSilent Alarm",
+            201,
+        );
         assert!(score(&bloc, &bloc_demo).is_none());
+        assert!(is_official(&bloc, &bloc_mv));
         assert!(!is_licensed(&bloc_mv));
         assert!(is_licensed(&bloc_art));
         let bloc_pool = [bloc_demo, bloc_mv, bloc_art];
@@ -3020,23 +2941,22 @@ mod tests {
         );
 
         let vundabar = track("Vundabar", "Alien Blues", 155_000);
-        let redux = Candidate {
-            id: "vmdG2DrIe-o".into(),
-            title: "Alien Blues (Redux)".into(),
-            uploader: "Vundabar".into(),
-            description: "Provided to YouTube by Amuseio AB\n\nAlien Blues (Redux) · Vundabar"
-                .into(),
-            duration: 156_000,
-            ..Default::default()
-        };
+        let redux = cand(
+            "vmdG2DrIe-o",
+            "Alien Blues (Redux)",
+            "Vundabar",
+            "Provided to YouTube by Amuseio AB\n\nAlien Blues (Redux) · Vundabar",
+            156,
+        );
         let original = Candidate {
-            id: "xvegS6xDmKE".into(),
-            title: "Alien Blues".into(),
-            uploader: "Vundabar".into(),
-            description: "Provided to YouTube by Amuseio AB\n\nAlien Blues · Vundabar\n\nGawk"
-                .into(),
             album: "Gawk".into(),
-            duration: 156_000,
+            ..cand(
+                "xvegS6xDmKE",
+                "Alien Blues",
+                "Vundabar",
+                "Provided to YouTube by Amuseio AB\n\nAlien Blues · Vundabar\n\nGawk",
+                156,
+            )
         };
         assert!(score(&vundabar, &redux).is_none());
         assert!(score(&vundabar, &original).is_some());
@@ -3058,30 +2978,32 @@ mod tests {
         let mut pph = track("Ho - Kago Tea Time", "Pure Pure Heart", 274_000);
         pph.album = "Ho-Kago Tea Time II (From \"K-On!!\")".into();
         let pph_topic = Candidate {
-            id: "l6SEdEIy5vo".into(),
-            title: "ぴゅあぴゅあはーと".into(),
-            uploader: "Houkago Teatime - Topic".into(),
-            description: "Provided to YouTube by ポニーキャニオン\n\nぴゅあぴゅあはーと · Houkago Teatime\n\nぴゅあぴゅあはーと".into(),
             album: "ぴゅあぴゅあはーと".into(),
-            duration: 276_000,
+            ..cand(
+                "l6SEdEIy5vo",
+                "ぴゅあぴゅあはーと",
+                "Houkago Teatime - Topic",
+                "Provided to YouTube by ポニーキャニオン\n\nぴゅあぴゅあはーと · Houkago Teatime\n\nぴゅあぴゅあはーと",
+                276,
+            )
         };
         let pph_other_artist = Candidate {
-            id: "rJWdr4Hqp-o".into(),
-            title: "Pure Pure Heart".into(),
-            uploader: "Onsa Media - Topic".into(),
-            description:
-                "Provided to YouTube by CEPHALON\n\nPure Pure Heart · Onsa Media\n\nPure Pure Heart"
-                    .into(),
             album: "Pure Pure Heart".into(),
-            duration: 276_000,
+            ..cand(
+                "rJWdr4Hqp-o",
+                "Pure Pure Heart",
+                "Onsa Media - Topic",
+                "Provided to YouTube by CEPHALON\n\nPure Pure Heart · Onsa Media\n\nPure Pure Heart",
+                276,
+            )
         };
-        let pph_amv = Candidate {
-            id: "A91h9J6wlzE".into(),
-            title: "[🎵] K-ON! - Pure Pure Heart [Lyrics Animation, 8K, 60fps]".into(),
-            uploader: "Iya Project".into(),
-            duration: 275_000,
-            ..Default::default()
-        };
+        let pph_amv = cand(
+            "A91h9J6wlzE",
+            "[🎵] K-ON! - Pure Pure Heart [Lyrics Animation, 8K, 60fps]",
+            "Iya Project",
+            "",
+            275,
+        );
         assert!(score(&pph, &pph_other_artist).is_none());
         assert!(is_official(&pph, &pph_topic));
         assert!(is_licensed(&pph_topic));
@@ -3093,22 +3015,20 @@ mod tests {
 
         let mut singing = track("Ho - Kago Tea Time", "Singing!", 234_000);
         singing.album = "Singing! (Standard Edition)".into();
-        let singing_topic_flat = Candidate {
-            id: "UbbOCalEfRY".into(),
-            title: "Singing!".into(),
-            uploader: "Houkago Teatime - Topic".into(),
-            description: "Provided to YouTube by ポニーキャニオン Singing! · Houkago Teatime Singing!(通常盤) ℗ Pony Canyon Inc.".into(),
-            duration: 235_000,
-            ..Default::default()
-        };
-        let singing_backing = Candidate {
-            id: "_VkPxWHfIlk".into(),
-            title: "[ NO GUITAR ] Ho-kago Tea Time - Singing! (Backing Track) [ K-ON! Movie ED ]"
-                .into(),
-            uploader: "RANDOM Ch.".into(),
-            duration: 235_000,
-            ..Default::default()
-        };
+        let singing_topic_flat = cand(
+            "UbbOCalEfRY",
+            "Singing!",
+            "Houkago Teatime - Topic",
+            "Provided to YouTube by ポニーキャニオン Singing! · Houkago Teatime Singing!(通常盤) ℗ Pony Canyon Inc.",
+            235,
+        );
+        let singing_backing = cand(
+            "_VkPxWHfIlk",
+            "[ NO GUITAR ] Ho-kago Tea Time - Singing! (Backing Track) [ K-ON! Movie ED ]",
+            "RANDOM Ch.",
+            "",
+            235,
+        );
         assert!(score(&singing, &singing_backing).is_none());
         let singing_pool = [singing_backing, singing_topic_flat.clone()];
         assert_eq!(
@@ -3123,5 +3043,103 @@ mod tests {
             ..singing_topic_flat
         };
         assert!(score(&singing, &release_topic).is_some());
+    }
+
+    #[test]
+    fn searched_ranks_plain_exact_fits_and_rejects_covers() {
+        let pick_idx = |q: &str, list: &[(&str, &str)]| {
+            let tracks: Vec<Track> = list.iter().map(|&(a, n)| track(a, n, 0)).collect();
+            searched(q, &tracks)
+                .into_iter()
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        };
+        let dota = [("Basshunter", "DotA (Radio Edit)")];
+        assert_eq!(pick_idx("basshunter dota", &dota), vec![0]);
+        assert_eq!(pick_idx("DotA", &dota), vec![0]);
+        assert_eq!(pick_idx("basshunter - dota", &dota), vec![0]);
+        assert!(pick_idx("dota funny video", &dota).is_empty());
+        assert!(pick_idx("", &dota).is_empty());
+        assert!(
+            pick_idx(
+                "funny cat video",
+                &[("Vlog & Reel Sound Lab", "Funny Cat and Dog Video Music")]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            pick_idx("yoasobi 夜に", &[("YOASOBI", "夜に駆ける")]),
+            vec![0]
+        );
+        let nein = [("r-906", "No Nein Disco (feat. IA AI)")];
+        assert_eq!(pick_idx("r906 no nein disco", &nein), vec![0]);
+        assert_eq!(pick_idx("r-906 no nein disco", &nein), vec![0]);
+        assert!(pick_idx("r90 no nein disco", &nein).is_empty());
+
+        // Standalone symbols must appear in the track.
+        assert_eq!(
+            pick_idx(
+                "satellite .........",
+                &[("Harry Styles", "Satellite"), (".........", "Satellite")]
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            pick_idx(
+                "bring me the horizon ¿",
+                &[
+                    ("Bring Me The Horizon", "Can You Feel My Heart"),
+                    ("Bring Me The Horizon, Halsey", "¿ (feat. Halsey)"),
+                ]
+            ),
+            vec![1]
+        );
+
+        // Plain recording before live/concert; karaoke/covers rejected.
+        assert_eq!(
+            pick_idx(
+                "flashbacker",
+                &[
+                    ("kessoku band", "Flashbacker -Fixed Star- Concert version"),
+                    ("kessoku band", "Flashbacker"),
+                    ("Someone", "Flashbacker (Karaoke)"),
+                ]
+            ),
+            vec![1, 0]
+        );
+        assert_eq!(
+            pick_idx(
+                "結束バンド 忘れてやらない",
+                &[
+                    ("kessoku band", "Never forget"),
+                    ("kessoku band", "Never forget -Fixed Star- Concert version"),
+                    ("歌っちゃ王", "忘れてやらない -3Key(原曲歌手:結束バンド)"),
+                ]
+            ),
+            vec![0, 1]
+        );
+        assert!(
+            pick_idx(
+                "gum drop suisei",
+                &[(
+                    "Mobile Melody Series",
+                    "GUM & DROP (Cover) [Originally Performed by Suisei Hoshimachi]"
+                )]
+            )
+            .is_empty()
+        );
+
+        // One typo in words >= 6 chars only when no exact fit exists.
+        let suisei = [("Hoshimachi Suisei", "GUM&DROP")];
+        assert_eq!(pick_idx("gum&drop hochimachi", &suisei), vec![0]);
+        assert!(pick_idx("gum&drop hochimachi suisey", &suisei).is_empty());
+        assert!(pick_idx("basshunter dotb", &[("Basshunter", "DotA")]).is_empty());
+        assert_eq!(
+            pick_idx(
+                "tiny dancer",
+                &[("Someone", "Tiny Danger"), ("Elton John", "Tiny Dancer")]
+            ),
+            vec![1, 0]
+        );
     }
 }

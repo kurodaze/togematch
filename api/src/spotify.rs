@@ -65,8 +65,8 @@ pub fn fetch(http: &Agent, link: &Link) -> Result<Listing, String> {
         .call()
         .and_then(|mut r| r.body_mut().read_to_string())
         .map_err(|e| format!("Spotify didn't answer: {e}"))?;
-    let entity = entity(&page).ok_or("couldn't read that Spotify page")?;
-    let unreadable = || "couldn't read that Spotify page".to_string();
+    const UNREADABLE: &str = "couldn't read that Spotify page";
+    let entity = entity(&page).ok_or(UNREADABLE)?;
     if link.kind == "track" {
         let artists: Vec<&str> = entity["artists"]
             .as_array()
@@ -75,7 +75,7 @@ pub fn fetch(http: &Agent, link: &Link) -> Result<Listing, String> {
             .filter_map(|a| a["name"].as_str())
             .collect();
         let track = Track {
-            name: entity["name"].as_str().ok_or_else(unreadable)?.into(),
+            name: entity["name"].as_str().ok_or(UNREADABLE)?.into(),
             artist: artists.join(", "),
             album: String::new(),
             duration: entity["duration"].as_i64().unwrap_or(0),
@@ -118,9 +118,11 @@ pub fn fetch(http: &Agent, link: &Link) -> Result<Listing, String> {
 
 /// The JSON the embed page renders from.
 fn entity(page: &str) -> Option<Value> {
-    let start = page.find(r#"<script id="__NEXT_DATA__" type="application/json">"#)?;
-    let json = &page[start..];
-    let json = &json[json.find('>')? + 1..json.find("</script>")?];
+    let json = page
+        .split_once(r#"<script id="__NEXT_DATA__" type="application/json">"#)?
+        .1
+        .split_once("</script>")?
+        .0;
     let mut data: Value = serde_json::from_str(json).ok()?;
     Some(data["props"]["pageProps"]["state"]["data"]["entity"].take()).filter(Value::is_object)
 }
